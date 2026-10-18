@@ -3,6 +3,7 @@ package user
 import (
 	"context"
 	"errors"
+	"path"
 	"strings"
 	"time"
 
@@ -34,9 +35,9 @@ func (service *UserRegisterService) Register(c *gin.Context) serializer.Response
 	dep := dependency.FromContext(c)
 	settings := dep.SettingProvider()
 
-	email := strings.ToLower(service.UserName)
+	email := strings.TrimSpace(strings.ToLower(service.UserName))
 	parts := strings.Split(email, "@")
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return serializer.ParamErr(c, "Invalid email address", nil)
 	}
 
@@ -46,25 +47,76 @@ func (service *UserRegisterService) Register(c *gin.Context) serializer.Response
 
 	filterMode := settings.FilterEmailProvider(c)
 	if filterMode != 0 {
-		domain := parts[1]
+		domain := strings.TrimSpace(parts[1])
 		rules := settings.FilterEmailProviderRule(c)
 		matched := false
+		hasRules := false
 		for _, rule := range rules {
 			rule = strings.TrimSpace(strings.ToLower(rule))
 			if rule == "" {
 				continue
 			}
-			rule = strings.TrimPrefix(rule, "@")
-			if domain == rule || strings.HasSuffix(domain, "."+rule) {
+			hasRules = true
+
+			// 1. Wildcard all
+			if rule == "*" {
+				matched = true
+				break
+			}
+
+			// 2. Exact email match (e.g. "boss@company.com")
+			if strings.Contains(rule, "@") && !strings.HasPrefix(rule, "@") && !strings.HasPrefix(rule, "*@") {
+				if email == rule {
+					matched = true
+					break
+				}
+				continue
+			}
+
+			// Clean domain prefix
+			cleanRule := strings.TrimPrefix(rule, "*@")
+			cleanRule = strings.TrimPrefix(cleanRule, "@")
+			cleanRule = strings.TrimPrefix(cleanRule, "*.")
+			cleanRule = strings.TrimPrefix(cleanRule, ".")
+			cleanRule = strings.TrimSuffix(cleanRule, ".")
+
+			if cleanRule == "" {
+				continue
+			}
+
+			// 3. Exact domain match
+			if domain == cleanRule {
+				matched = true
+				break
+			}
+
+			// 4. Subdomain match (e.g. domain "sub.example.com" matches rule "example.com")
+			if strings.HasSuffix(domain, "."+cleanRule) {
+				matched = true
+				break
+			}
+
+			// 5. Pattern match (e.g. "mail-*.example.com" or "*.edu.cn")
+			if ok, _ := path.Match(rule, domain); ok {
+				matched = true
+				break
+			}
+			if ok, _ := path.Match(cleanRule, domain); ok {
 				matched = true
 				break
 			}
 		}
-		if filterMode == 1 && !matched {
-			return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider not in whitelist", nil)
-		}
-		if filterMode == 2 && matched {
-			return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider is in blacklist", nil)
+
+		if filterMode == 1 {
+			// Whitelist mode: if no rules are configured, or if not matched, forbid registration
+			if !hasRules || !matched {
+				return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider not in whitelist", nil)
+			}
+		} else if filterMode == 2 {
+			// Blacklist mode: if rules are configured and matched, forbid registration
+			if hasRules && matched {
+				return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider is in blacklist", nil)
+			}
 		}
 	}
 

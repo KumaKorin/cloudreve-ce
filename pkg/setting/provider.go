@@ -874,7 +874,13 @@ func (s *settingProvider) FilterEmailProvider(ctx context.Context) int {
 }
 
 func (s *settingProvider) FilterEmailProviderRule(ctx context.Context) []string {
-	return s.getStringList(ctx, "filter_email_provider_rule", []string{})
+	raw := s.getString(ctx, "filter_email_provider_rule", "")
+	if strings.TrimSpace(raw) == "" {
+		return []string{}
+	}
+	return strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '，' || r == '；' || r == ' ' || r == '\t'
+	})
 }
 
 func (s *settingProvider) DisableSubAddressEmail(ctx context.Context) bool {

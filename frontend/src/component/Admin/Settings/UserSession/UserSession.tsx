@@ -168,8 +168,12 @@ const UserSession = () => {
             </SettingForm>
             {values.filter_email_provider && values.filter_email_provider !== "0" && (
               <SettingForm title={t("vas.filterEmailProviderRule")} lgWidth={5}>
-                <FormControl>
+                <FormControl fullWidth>
                   <DenseFilledTextField
+                    fullWidth
+                    multiline
+                    minRows={2}
+                    maxRows={6}
                     value={values.filter_email_provider_rule ?? ""}
                     onChange={(e) =>
                       setSettings({
