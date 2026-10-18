@@ -1,6 +1,6 @@
-From 7ce349700bbe41aa1463be17cac9819b01d39252 Mon Sep 17 00:00:00 2001
+From 2f1d5d748a1e1d544aa8aa3c385a8f1f3f015279 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
-Date: Fri, 16 Oct 2026 16:08:36 +0800
+Date: Sun, 18 Oct 2026 21:16:54 +0800
 Subject: [PATCH] feat: support storage policy relocation and registration
  email filtering
 
@@ -8,13 +8,13 @@ Subject: [PATCH] feat: support storage policy relocation and registration
  src/api/api.ts                                |  18 +++
  .../Group/EditGroup/FileManagementSection.tsx |  24 ++-
  src/component/Admin/Settings/Settings.tsx     |   3 +
- .../Settings/UserSession/UserSession.tsx      |  46 ++++--
+ .../Settings/UserSession/UserSession.tsx      |  50 +++++--
  .../FileManager/ContextMenu/MoreMenuItems.tsx |  19 +++
  src/component/FileManager/Dialogs/Dialogs.tsx |   3 +
  .../FileManager/Dialogs/Relocate.tsx          | 140 ++++++++++++++++++
  .../Pages/Tasks/TaskSummaryTitle.tsx          |  26 ++++
  src/redux/globalStateSlice.ts                 |  19 +++
- 9 files changed, 281 insertions(+), 17 deletions(-)
+ 9 files changed, 285 insertions(+), 17 deletions(-)
  create mode 100644 frontend/src/component/FileManager/Dialogs/Relocate.tsx
 
 diff --git a/src/api/api.ts b/src/api/api.ts
@@ -112,7 +112,7 @@ index e95bfb5..1950807 100644
                  >
                    <UserSession />
 diff --git a/src/component/Admin/Settings/UserSession/UserSession.tsx b/src/component/Admin/Settings/UserSession/UserSession.tsx
-index bb264cc..1d1adb8 100644
+index bb264cc..6be3e77 100644
 --- a/src/component/Admin/Settings/UserSession/UserSession.tsx
 +++ b/src/component/Admin/Settings/UserSession/UserSession.tsx
 @@ -139,12 +139,19 @@ const UserSession = () => {
@@ -138,15 +138,19 @@ index bb264cc..1d1adb8 100644
                          <ListItemText
                            slotProps={{
                              primary: { variant: "body2" },
-@@ -159,16 +166,35 @@ const UserSession = () => {
+@@ -159,16 +166,39 @@ const UserSession = () => {
                  <NoMarginHelperText>{t("vas.filterEmailProviderDes")}</NoMarginHelperText>
                </FormControl>
              </SettingForm>
 -            <SettingForm lgWidth={5} pro>
 +            {values.filter_email_provider && values.filter_email_provider !== "0" && (
 +              <SettingForm title={t("vas.filterEmailProviderRule")} lgWidth={5}>
-+                <FormControl>
++                <FormControl fullWidth>
 +                  <DenseFilledTextField
++                    fullWidth
++                    multiline
++                    minRows={2}
++                    maxRows={6}
 +                    value={values.filter_email_provider_rule ?? ""}
 +                    onChange={(e) =>
 +                      setSettings({
