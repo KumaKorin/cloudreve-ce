@@ -38,6 +38,7 @@ func InitializeDBClient(l logging.Logger,
 		}
 	} else {
 		l.Info("Database schema is up to date.")
+		migrateDefaultSettings(l, client, ctx, kv)
 	}
 
 	//createMockData(client, ctx)

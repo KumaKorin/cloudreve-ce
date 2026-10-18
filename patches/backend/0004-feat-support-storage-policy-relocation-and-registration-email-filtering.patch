@@ -1,28 +1,60 @@
-From 7ce349700bbe41aa1463be17cac9819b01d39252 Mon Sep 17 00:00:00 2001
+From 00b2a85aadd52c9d60e0f06ff069325ea71fd847 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
-Date: Fri, 16 Oct 2026 16:08:36 +0800
+Date: Sun, 18 Oct 2026 21:16:54 +0800
 Subject: [PATCH] feat: support storage policy relocation and registration
  email filtering
 
 ---
- inventory/setting.go                  |   3 +
+ inventory/client.go                   |   1 +
+ inventory/setting.go                  |  14 +-
  inventory/types/types.go              |   6 +-
  pkg/filemanager/fs/dbfs/dbfs.go       |   8 +-
  pkg/filemanager/fs/dbfs/navigator.go  |   2 +
  pkg/filemanager/workflows/relocate.go | 357 ++++++++++++++++++++++++++
- pkg/setting/provider.go               |  18 ++
+ pkg/setting/provider.go               |  24 ++
  routers/controllers/file.go           |  17 ++
  routers/router.go                     |   6 +
  service/explorer/workflows.go         |  57 ++++
- service/user/register.go              |  36 ++-
- 10 files changed, 506 insertions(+), 4 deletions(-)
+ service/user/register.go              |  88 ++++++-
+ 11 files changed, 573 insertions(+), 7 deletions(-)
  create mode 100644 pkg/filemanager/workflows/relocate.go
 
+diff --git a/inventory/client.go b/inventory/client.go
+index 2a1ac1f..998325d 100644
+--- a/inventory/client.go
++++ b/inventory/client.go
+@@ -38,6 +38,7 @@ func InitializeDBClient(l logging.Logger,
+ 		}
+ 	} else {
+ 		l.Info("Database schema is up to date.")
++		migrateDefaultSettings(l, client, ctx, kv)
+ 	}
+ 
+ 	//createMockData(client, ctx)
 diff --git a/inventory/setting.go b/inventory/setting.go
-index 78ce9de..811ed8c 100644
+index 78ce9de..7e236b1 100644
 --- a/inventory/setting.go
 +++ b/inventory/setting.go
-@@ -497,6 +497,9 @@ var DefaultSettings = map[string]string{
+@@ -73,10 +73,15 @@ func (c *settingClient) Gets(ctx context.Context, names []string) (map[string]st
+ 
+ func (c *settingClient) Set(ctx context.Context, settings map[string]string) error {
+ 	for k, v := range settings {
+-		if err := c.client.Setting.Update().Where(setting.Name(k)).SetValue(v).Exec(ctx); err != nil {
+-			return fmt.Errorf("failed to create setting %q: %w", k, err)
++		count, err := c.client.Setting.Update().Where(setting.Name(k)).SetValue(v).Save(ctx)
++		if err != nil {
++			return fmt.Errorf("failed to update setting %q: %w", k, err)
++		}
++		if count == 0 {
++			if err := c.client.Setting.Create().SetName(k).SetValue(v).Exec(ctx); err != nil {
++				return fmt.Errorf("failed to create setting %q: %w", k, err)
++			}
+ 		}
+-
+ 	}
+ 
+ 	return nil
+@@ -497,6 +502,9 @@ var DefaultSettings = map[string]string{
  	"pwa_theme_color":                            "#000000",
  	"pwa_background_color":                       "#ffffff",
  	"register_enabled":                           `1`,
@@ -466,7 +498,7 @@ index 0000000..d0e4455
 +	}
 +}
 diff --git a/pkg/setting/provider.go b/pkg/setting/provider.go
-index 5fb80a5..edc59f2 100644
+index 5fb80a5..0e06eb9 100644
 --- a/pkg/setting/provider.go
 +++ b/pkg/setting/provider.go
 @@ -239,6 +239,12 @@ type (
@@ -482,7 +514,7 @@ index 5fb80a5..edc59f2 100644
  	}
  	UseFirstSiteUrlCtxKey = struct{}
  )
-@@ -863,6 +869,18 @@ func (s *settingProvider) RegisterEnabled(ctx context.Context) bool {
+@@ -863,6 +869,24 @@ func (s *settingProvider) RegisterEnabled(ctx context.Context) bool {
  	return s.getBoolean(ctx, "register_enabled", false)
  }
  
@@ -491,7 +523,13 @@ index 5fb80a5..edc59f2 100644
 +}
 +
 +func (s *settingProvider) FilterEmailProviderRule(ctx context.Context) []string {
-+	return s.getStringList(ctx, "filter_email_provider_rule", []string{})
++	raw := s.getString(ctx, "filter_email_provider_rule", "")
++	if strings.TrimSpace(raw) == "" {
++		return []string{}
++	}
++	return strings.FieldsFunc(raw, func(r rune) bool {
++		return r == ',' || r == ';' || r == '\n' || r == '\r' || r == '，' || r == '；' || r == ' ' || r == '\t'
++	})
 +}
 +
 +func (s *settingProvider) DisableSubAddressEmail(ctx context.Context) bool {
@@ -612,16 +650,24 @@ index 8bef8c9..71998ef 100644
 +}
 +
 diff --git a/service/user/register.go b/service/user/register.go
-index 0273549..ee601c5 100644
+index 0273549..e68d4c6 100644
 --- a/service/user/register.go
 +++ b/service/user/register.go
-@@ -34,9 +34,43 @@ func (service *UserRegisterService) Register(c *gin.Context) serializer.Response
+@@ -3,6 +3,7 @@ package user
+ import (
+ 	"context"
+ 	"errors"
++	"path"
+ 	"strings"
+ 	"time"
+ 
+@@ -34,9 +35,94 @@ func (service *UserRegisterService) Register(c *gin.Context) serializer.Response
  	dep := dependency.FromContext(c)
  	settings := dep.SettingProvider()
  
-+	email := strings.ToLower(service.UserName)
++	email := strings.TrimSpace(strings.ToLower(service.UserName))
 +	parts := strings.Split(email, "@")
-+	if len(parts) != 2 {
++	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 +		return serializer.ParamErr(c, "Invalid email address", nil)
 +	}
 +
@@ -631,25 +677,76 @@ index 0273549..ee601c5 100644
 +
 +	filterMode := settings.FilterEmailProvider(c)
 +	if filterMode != 0 {
-+		domain := parts[1]
++		domain := strings.TrimSpace(parts[1])
 +		rules := settings.FilterEmailProviderRule(c)
 +		matched := false
++		hasRules := false
 +		for _, rule := range rules {
 +			rule = strings.TrimSpace(strings.ToLower(rule))
 +			if rule == "" {
 +				continue
 +			}
-+			rule = strings.TrimPrefix(rule, "@")
-+			if domain == rule || strings.HasSuffix(domain, "."+rule) {
++			hasRules = true
++
++			// 1. Wildcard all
++			if rule == "*" {
++				matched = true
++				break
++			}
++
++			// 2. Exact email match (e.g. "boss@company.com")
++			if strings.Contains(rule, "@") && !strings.HasPrefix(rule, "@") && !strings.HasPrefix(rule, "*@") {
++				if email == rule {
++					matched = true
++					break
++				}
++				continue
++			}
++
++			// Clean domain prefix
++			cleanRule := strings.TrimPrefix(rule, "*@")
++			cleanRule = strings.TrimPrefix(cleanRule, "@")
++			cleanRule = strings.TrimPrefix(cleanRule, "*.")
++			cleanRule = strings.TrimPrefix(cleanRule, ".")
++			cleanRule = strings.TrimSuffix(cleanRule, ".")
++
++			if cleanRule == "" {
++				continue
++			}
++
++			// 3. Exact domain match
++			if domain == cleanRule {
++				matched = true
++				break
++			}
++
++			// 4. Subdomain match (e.g. domain "sub.example.com" matches rule "example.com")
++			if strings.HasSuffix(domain, "."+cleanRule) {
++				matched = true
++				break
++			}
++
++			// 5. Pattern match (e.g. "mail-*.example.com" or "*.edu.cn")
++			if ok, _ := path.Match(rule, domain); ok {
++				matched = true
++				break
++			}
++			if ok, _ := path.Match(cleanRule, domain); ok {
 +				matched = true
 +				break
 +			}
 +		}
-+		if filterMode == 1 && !matched {
-+			return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider not in whitelist", nil)
-+		}
-+		if filterMode == 2 && matched {
-+			return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider is in blacklist", nil)
++
++		if filterMode == 1 {
++			// Whitelist mode: if no rules are configured, or if not matched, forbid registration
++			if !hasRules || !matched {
++				return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider not in whitelist", nil)
++			}
++		} else if filterMode == 2 {
++			// Blacklist mode: if rules are configured and matched, forbid registration
++			if hasRules && matched {
++				return serializer.ErrWithDetails(c, serializer.CodeEmailProviderBaned, "Email provider is in blacklist", nil)
++			}
 +		}
 +	}
 +
