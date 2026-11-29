@@ -64,6 +64,7 @@ func (s *ShareInfoService) Get(c *gin.Context) (*explorer.Share, error) {
 
 	ctx := context.WithValue(c, inventory.LoadShareUser{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadShareFile{}, true)
+	ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
 	share, err := shareClient.GetByID(ctx, hashid.FromContext(c))
 	if err != nil {
 		if ent.IsNotFound(err) {
@@ -141,6 +142,7 @@ func (s *ListShareService) List(c *gin.Context) (*ListShareResponse, error) {
 
 	ctx := context.WithValue(c, inventory.LoadShareUser{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadShareFile{}, true)
+	ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadFileMetadata{}, true)
 	res, err := shareClient.List(ctx, args)
 	if err != nil {
@@ -181,6 +183,7 @@ func (s *ListShareService) ListInUserProfile(c *gin.Context, uid int) (*ListShar
 
 	ctx := context.WithValue(c, inventory.LoadShareUser{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadShareFile{}, true)
+	ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
 	ctx = context.WithValue(ctx, inventory.LoadFileMetadata{}, true)
 	res, err := shareClient.List(ctx, args)
 	if err != nil {

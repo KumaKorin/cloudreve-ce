@@ -34,9 +34,18 @@ func (f *DBFS) PreValidateUpload(ctx context.Context, dst *fs.URI, files ...fs.P
 		return fmt.Errorf("destination is not a folder")
 	}
 
+	if dst.FileSystem() == constants.FileSystemShare {
+		if sn, ok := navigator.(*shareNavigator); ok {
+			if !sn.HasPermission(types.FilePermissionCreate) && !sn.HasPermission(types.FilePermissionUpdate) {
+				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission in share"))
+			}
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+	}
+
 	// check ownership
-	if f.user.ID != dstFile.OwnerID() {
-		return fmt.Errorf("failed to evaluate permission: %w", err)
+	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && f.user.ID != dstFile.OwnerID() {
+		return fs.ErrOwnerOnly
 	}
 
 	total := int64(0)
@@ -292,7 +301,20 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 
 func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (fs.File, error) {
 	// Get placeholder file
-	file, err := f.Get(ctx, session.Props.Uri, WithFileEntities(), WithNotRoot())
+	getCtx := ctx
+	if session.Props.Uri.FileSystem() == constants.FileSystemShare {
+		navigator, err := f.getNavigator(ctx, session.Props.Uri, NavigatorCapabilityUploadFile, NavigatorCapabilityLockFile)
+		if err != nil {
+			return nil, err
+		}
+		if sn, ok := navigator.(*shareNavigator); ok {
+			if !sn.HasPermission(types.FilePermissionCreate) && !sn.HasPermission(types.FilePermissionUpdate) {
+				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission in share"))
+			}
+			getCtx = WithBypassOwnerCheck(ctx)
+		}
+	}
+	file, err := f.Get(getCtx, session.Props.Uri, WithFileEntities(), WithNotRoot())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get placeholder file: %w", err)
 	}
@@ -401,6 +423,19 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 // - File unlocked, upload session valid
 // - File unlocked, upload session not valid
 func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string, session *fs.UploadSession) ([]fs.Entity, *fs.IndexDiff, error) {
+	if path.FileSystem() == constants.FileSystemShare {
+		navigator, err := f.getNavigator(ctx, path, NavigatorCapabilityUploadFile, NavigatorCapabilityLockFile)
+		if err != nil {
+			return nil, nil, err
+		}
+		if sn, ok := navigator.(*shareNavigator); ok {
+			if !sn.HasPermission(types.FilePermissionCreate) && !sn.HasPermission(types.FilePermissionUpdate) && !sn.HasPermission(types.FilePermissionDelete) {
+				return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission in share"))
+			}
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+	}
+
 	// Get placeholder file
 	file, err := f.Get(ctx, path, WithFileEntities(), WithNotRoot())
 	if err != nil {
@@ -421,10 +456,6 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 			release()
 			ctx = fs.LockSessionToContext(ctx, ls)
 		}
-	}
-
-	if path.FileSystem() == constants.FileSystemShare {
-		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && filePrivate.OwnerID() != f.user.ID {

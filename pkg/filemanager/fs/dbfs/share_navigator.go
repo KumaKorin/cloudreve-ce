@@ -300,8 +300,67 @@ func (n *shareNavigator) EvaluatedPerm() string {
 }
 
 func (n *shareNavigator) Capabilities(isSearching bool) *fs.NavigatorProps {
+	// Build a dynamic capability set based on evaluated permissions so the
+	// frontend receives accurate capability flags per-user instead of the
+	// global static set.
+	// When evaluatedPerm is empty (navigator not yet initialized / state not
+	// yet restored), fall back to the static full set so that getNavigator's
+	// capability pre-check still passes.
+	cap := &boolset.BooleanSet{}
+	if n.evaluatedPerm == "" {
+		// Not yet initialised – use the static set for the routing check.
+		cap = shareNavigatorCapability
+	} else {
+		// Capabilities that are always available on a share (read-only baseline)
+		boolset.Sets(map[NavigatorCapability]bool{
+			NavigatorCapabilityLockFile:    true,
+			NavigatorCapabilityInfo:        true,
+			NavigatorCapabilityEnterFolder: true,
+		}, cap)
+
+		if n.HasPermission(types.FilePermissionList) || n.HasPermission(types.FilePermissionRead) {
+			boolset.Set(NavigatorCapabilityListChildren, true, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionRead) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityDownloadFile:  true,
+				NavigatorCapabilityGenerateThumb: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionUpdate) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityRenameFile:     true,
+				NavigatorCapabilityModifyProps:    true,
+				NavigatorCapabilityUpdateMetadata: true,
+				NavigatorCapabilityVersionControl: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionCreate) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityCreateFile:  true,
+				NavigatorCapabilityUploadFile:  true,
+				NavigatorCapabilityMoveToShare: true,
+				NavigatorCapabilityCopyToShare: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionDelete) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityDeleteFile: true,
+				NavigatorCapabilitySoftDelete: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionShare) {
+			boolset.Set(NavigatorCapabilityShare, true, cap)
+		}
+	}
+
 	res := &fs.NavigatorProps{
-		Capability:            shareNavigatorCapability,
+		Capability:            cap,
 		OrderDirectionOptions: fullOrderDirectionOption,
 		OrderByOptions:        fullOrderByOption,
 		MaxPageSize:           n.config.MaxPageSize,

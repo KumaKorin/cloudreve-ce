@@ -316,7 +316,7 @@ func (f *DBFS) SoftDelete(ctx context.Context, path ...*fs.URI) error {
 	lockTargets := lo.Map(targets, func(value *File, key int) *LockByPath {
 		return &LockByPath{value.Uri(true), value, value.Type(), ""}
 	})
-	ls, err := f.acquireByPath(ctx, -1, f.user, false, fs.LockApp(fs.ApplicationSoftDelete), lockTargets...)
+	ls, err := f.acquireByPath(WithBypassOwnerCheck(ctx), -1, f.user, false, fs.LockApp(fs.ApplicationSoftDelete), lockTargets...)
 	defer func() { _ = f.Release(ctx, ls) }()
 	if err != nil {
 		return err
@@ -397,7 +397,6 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 					continue
 				}
 				fileCtx = WithBypassOwnerCheck(ctx)
-				ctx = fileCtx
 			}
 		}
 
@@ -426,7 +425,7 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 	lockTargets := lo.Map(targets, func(value *File, key int) *LockByPath {
 		return &LockByPath{value.Uri(true), value, value.Type(), ""}
 	})
-	ls, err := f.acquireByPath(ctx, -1, f.user, false, fs.LockApp(fs.ApplicationDelete), lockTargets...)
+	ls, err := f.acquireByPath(WithBypassOwnerCheck(ctx), -1, f.user, false, fs.LockApp(fs.ApplicationDelete), lockTargets...)
 	defer func() { _ = f.Release(ctx, ls) }()
 	if err != nil {
 		return nil, nil, err
@@ -469,6 +468,19 @@ func (f *DBFS) VersionControl(ctx context.Context, path *fs.URI, versionId int, 
 	target, err := f.getFileByPath(ctx, navigator, path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get target file: %w", err)
+	}
+
+	if path.FileSystem() == constants.FileSystemShare {
+		if sn, ok := navigator.(*shareNavigator); ok {
+			perm := types.FilePermissionUpdate
+			if delete {
+				perm = types.FilePermissionDelete
+			}
+			if !sn.HasPermission(perm) {
+				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no version control permission in share"))
+			}
+			ctx = WithBypassOwnerCheck(ctx)
+		}
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.Owner().ID != f.user.ID {
@@ -645,7 +657,6 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 					continue
 				}
 				fileCtx = WithBypassOwnerCheck(ctx)
-				ctx = fileCtx
 			}
 		}
 
@@ -701,7 +712,7 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 			allLockTargets = append(allLockTargets, dstRestoreTargets...)
 		}
 		allLockTargets = append(allLockTargets, dstLockTargets...)
-		ls, err := f.acquireByPath(ctx, -1, f.user, false, fs.LockApp(fs.ApplicationMoveCopy), allLockTargets...)
+		ls, err := f.acquireByPath(WithBypassOwnerCheck(ctx), -1, f.user, false, fs.LockApp(fs.ApplicationMoveCopy), allLockTargets...)
 		defer func() { _ = f.Release(ctx, ls) }()
 		if err != nil {
 			return nil, err
