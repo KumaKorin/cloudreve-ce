@@ -326,6 +326,7 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				)
 				oauthRouter.POST("consent",
 					middleware.LoginRequired(),
+					middleware.FirstPartyRequired(),
 					controllers.FromJSON[oauth.GrantService](oauth.GrantParamCtx{}),
 					controllers.GrantAppConsent,
 				)
@@ -402,7 +403,6 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 			)
 			// 邮件激活 Done
 			user.GET("activate/:id",
-				middleware.SignRequired(dep.GeneralAuth()),
 				middleware.HashID(hashid.UserID),
 				controllers.UserActivate,
 			)
@@ -797,7 +797,7 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 			)
 
 			// 取得文件外链
-			source := file.Group("source")
+			source := file.Group("source", middleware.RequiredScopes(types.ScopeFilesWrite))
 			{
 				source.PUT("",
 					controllers.FromJSON[explorer.GetDirectLinkService](explorer.GetDirectLinkParamCtx{}),
