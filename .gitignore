@@ -33,6 +33,7 @@ conf/conf.ini
 .vscode/
 
 dist/
+build_dist/
 data/
 tmp/
 .devcontainer/
