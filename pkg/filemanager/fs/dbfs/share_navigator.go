@@ -57,6 +57,7 @@ type (
 		share           *ent.Share
 		owner           *ent.User
 		evaluatedPerm   string
+		evaluatedPermBs *boolset.BooleanSet // cached parsed boolset; invalidated on RestoreState
 		disableRecycle  bool
 		persist         func()
 	}
@@ -94,6 +95,7 @@ func (n *shareNavigator) RestoreState(s State) error {
 		n.share = state.Share
 		n.owner = state.Owner
 		n.evaluatedPerm = state.EvaluatedPerm
+		n.evaluatedPermBs = nil // invalidate cache when restoring state
 		return nil
 	}
 
@@ -288,11 +290,15 @@ func (n *shareNavigator) HasPermission(perm types.FilePermission) bool {
 	if n.evaluatedPerm == "" {
 		return false
 	}
-	bs, err := boolset.FromString(n.evaluatedPerm)
-	if err != nil || bs == nil {
-		return false
+	// Use cached parsed boolset to avoid repeated string parsing.
+	if n.evaluatedPermBs == nil {
+		bs, err := boolset.FromString(n.evaluatedPerm)
+		if err != nil || bs == nil {
+			return false
+		}
+		n.evaluatedPermBs = bs
 	}
-	return bs.Enabled(int(perm))
+	return n.evaluatedPermBs.Enabled(int(perm))
 }
 
 func (n *shareNavigator) EvaluatedPerm() string {

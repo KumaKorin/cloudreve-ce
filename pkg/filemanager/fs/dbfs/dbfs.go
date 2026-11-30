@@ -579,12 +579,12 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
 	}
 
 	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok && sn.HasPermission(types.FilePermissionRead) {
+		if sn, ok := navigator.(*shareNavigator); ok && (sn.HasPermission(types.FilePermissionRead) || sn.HasPermission(types.FilePermissionList)) {
 			ctx = WithBypassOwnerCheck(ctx)
 		}
 	}
 
-	// Require Read permission
+	// Require Read or List permission
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
 		return fs.ErrOwnerOnly
 	}
