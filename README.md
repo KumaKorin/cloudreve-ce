@@ -133,6 +133,7 @@ git am /path/to/patches/frontend/*.patch
 | `0002` | Admin Dashboard Badge Standardization | Standardize admin dashboard top-right badge to `CE` |
 | `0003` | Group Policy Equal Authorization & Core Actions | Equal policy authorization for all groups; restore Move, Copy, and Permission capabilities |
 | `0004` | Storage Policy Relocation & Email Filtering | Asynchronous file/directory cross-policy transfer; email provider whitelist/blacklist and sub-address protection |
+| `0005` | Granular Share Permissions Enforcement | Enforce evaluated permissions at DBFS entry points, prevent bypass by link password holders |
 
 ### Option 3: Step-by-Step Manual Build
 
