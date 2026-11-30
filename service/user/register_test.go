@@ -45,6 +45,9 @@ func (*registrationTestSettings) SiteBasic(context.Context) *setting.SiteBasic {
 	return &setting.SiteBasic{Name: "Registration test"}
 }
 func (*registrationTestSettings) Logo(context.Context) *setting.Logo { return &setting.Logo{} }
+func (*registrationTestSettings) DisableSubAddressEmail(context.Context) bool { return false }
+func (*registrationTestSettings) FilterEmailProvider(context.Context) int     { return 0 }
+func (*registrationTestSettings) FilterEmailProviderRule(context.Context) []string { return nil }
 
 type registrationTestEmail struct {
 	email.Driver
