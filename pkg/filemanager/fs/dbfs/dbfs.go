@@ -483,6 +483,10 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 			}
 		}
 
+		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+
 		if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
 			return nil, fs.ErrOwnerOnly
 		}
@@ -585,6 +589,10 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
 	}
 
 	// Require Read or List permission
+	if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+		// Administrator browsing another user's files (read-only).
+		ctx = WithBypassOwnerCheck(ctx)
+	}
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
 		return fs.ErrOwnerOnly
 	}

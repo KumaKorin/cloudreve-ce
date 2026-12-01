@@ -34,13 +34,13 @@ func FullSharePermission() string {
 
 // EvaluateSharePermission calculates the effective FilePermission base64 string for a given requester on a share.
 func EvaluateSharePermission(setting *types.PermissionSettingReq, requester *ent.User, owner *ent.User, encoder hashid.Encoder) string {
-	// If requester is owner, or is admin, grant full permissions
+	// The owner always has full permissions.
 	if requester != nil && owner != nil && requester.ID == owner.ID {
 		return FullSharePermission()
 	}
-	if requester != nil && requester.Edges.Group != nil && requester.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
-		return FullSharePermission()
-	}
+	// Administrators are intentionally NOT special-cased: they must obey the
+	// share's permission settings like any other requester. Admins browse user
+	// files through the user's "my" file system instead.
 
 	if setting == nil {
 		return DefaultSharePermission()

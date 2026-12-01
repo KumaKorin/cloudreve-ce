@@ -155,7 +155,6 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error) 
 	n.shareRoot.OwnerModel = n.owner
 	n.shareRoot.IsUserRoot = true
 	n.shareRoot.disableView = (share.Props == nil || !share.Props.ShareView) && n.user.ID != n.owner.ID
-	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
 
 	// Check if any ancestors is deleted
 	if ownerRoot.Name() != inventory.RootFolderName {
@@ -188,7 +187,8 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error) 
 	}
 	n.evaluatedPerm = EvaluateSharePermission(permSetting, n.user, n.owner, n.hasher)
 	n.shareRoot.PermissionStr = n.evaluatedPerm
-
+	// Capabilities depend on the evaluated permission, so compute them only now.
+	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
 	return n.shareRoot, nil
 }
 

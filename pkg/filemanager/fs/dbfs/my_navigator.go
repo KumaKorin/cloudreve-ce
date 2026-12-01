@@ -42,6 +42,30 @@ type myNavigator struct {
 	root           *File
 	disableRecycle bool
 	persist        func()
+	// readOnly is true when an administrator is browsing another user's files.
+	readOnly bool
+}
+
+// myNavigatorReadOnlyCapability is the capability set exposed to administrators
+// browsing other users' files: browsing, previewing and downloading only.
+var myNavigatorReadOnlyCapability = func() *boolset.BooleanSet {
+	bs := &boolset.BooleanSet{}
+	boolset.Sets(map[NavigatorCapability]bool{
+		NavigatorCapabilityDownloadFile:  true,
+		NavigatorCapabilityListChildren:  true,
+		NavigatorCapabilityGenerateThumb: true,
+		NavigatorCapabilityLockFile:      true,
+		NavigatorCapabilityInfo:          true,
+		NavigatorCapabilityEnterFolder:   true,
+	}, bs)
+	return bs
+}()
+
+func (n *myNavigator) capability() *boolset.BooleanSet {
+	if n.readOnly {
+		return myNavigatorReadOnlyCapability
+	}
+	return myNavigatorCapability
 }
 
 func (n *myNavigator) Recycle() {
@@ -65,6 +89,7 @@ func (n *myNavigator) RestoreState(s State) error {
 	n.disableRecycle = true
 	if state, ok := s.(*File); ok {
 		n.root = state
+		n.readOnly = state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID
 		return nil
 	}
 
@@ -83,7 +108,12 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("invalid user id"))
 		}
 		if fsUid != n.user.ID {
-			return nil, ErrPermissionDenied
+			// Only administrators may browse other users' files, read-only.
+			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+			if !isAdmin {
+				return nil, ErrPermissionDenied
+			}
+			n.readOnly = true
 		}
 
 		ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
@@ -135,7 +165,7 @@ func (n *myNavigator) walkNext(ctx context.Context, root *File, next string, isL
 
 func (n *myNavigator) Capabilities(isSearching bool) *fs.NavigatorProps {
 	res := &fs.NavigatorProps{
-		Capability:            myNavigatorCapability,
+		Capability:            n.capability(),
 		OrderDirectionOptions: fullOrderDirectionOption,
 		OrderByOptions:        fullOrderByOption,
 		MaxPageSize:           n.config.MaxPageSize,
