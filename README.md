@@ -134,6 +134,7 @@ git am /path/to/patches/frontend/*.patch
 | `0003` | Group Policy Equal Authorization & Core Actions | Equal policy authorization for all groups; restore Move, Copy, and Permission capabilities |
 | `0004` | Storage Policy Relocation & Email Filtering | Asynchronous file/directory cross-policy transfer; email provider whitelist/blacklist and sub-address protection |
 | `0005` | Granular Share Permissions Enforcement | Enforce evaluated permissions at DBFS entry points, prevent bypass by link password holders |
+| `0006` (backend) / `0005` (frontend) | Admin Read-only User File Browsing | Admins can browse/preview/download any user's files via `cloudreve://<uid>@my` (read-only); admins no longer bypass share permissions; the "Open user files" button no longer shows the Pro dialog |
 
 ### Option 3: Step-by-Step Manual Build
 

@@ -1,0 +1,72 @@
+From 8e16ba843d692123ceb963077e6fe5f72ce77369 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Wed, 2 Dec 2026 00:14:41 +0800
+Subject: [PATCH] feat(admin): enable Open User Files button without Pro prompt
+
+Open the user's file space (cloudreve://<hash_id>@my) in a new tab instead of showing the Pro-only dialog.
+---
+ src/component/Admin/User/UserDialog/UserForm.tsx | 15 ++++++++-------
+ 1 file changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/src/component/Admin/User/UserDialog/UserForm.tsx b/src/component/Admin/User/UserDialog/UserForm.tsx
+index a5eff88..bab3c42 100644
+--- a/src/component/Admin/User/UserDialog/UserForm.tsx
++++ b/src/component/Admin/User/UserDialog/UserForm.tsx
+@@ -14,7 +14,7 @@ import {
+   useTheme,
+ } from "@mui/material";
+ import { useSnackbar } from "notistack";
+-import { useCallback, useContext, useState } from "react";
++import { useCallback, useContext } from "react";
+ import { useTranslation } from "react-i18next";
+ import { sendCalibrateUserStorage } from "../../../../api/api";
+ import { UserStatus } from "../../../../api/dashboard";
+@@ -24,10 +24,9 @@ import { DenseFilledTextField, DenseSelect, SecondaryButton } from "../../../Com
+ import UserAvatar from "../../../Common/User/UserAvatar";
+ import { SquareMenuItem } from "../../../FileManager/ContextMenu/ContextMenu";
+ import Delete from "../../../Icons/Delete";
+-import SettingForm, { ProChip } from "../../../Pages/Setting/SettingForm";
++import SettingForm from "../../../Pages/Setting/SettingForm";
+ import { CapacityBar } from "../../../Pages/Setting/StorageSetting";
+ import GroupSelectionInput from "../../Common/GroupSelectionInput";
+-import ProDialog from "../../Common/ProDialog";
+ import { NoMarginHelperText } from "../../Settings/Settings";
+ import { UserDialogContext } from "./UserDialog";
+ 
+@@ -38,7 +37,10 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
+   const isMobile = useMediaQuery(theme.breakpoints.down("md"));
+   const { t } = useTranslation("dashboard");
+   const { formRef, values, setUser } = useContext(UserDialogContext);
+-  const [proOpen, setProOpen] = useState(false);
++
++  const openUserFiles = useCallback(() => {
++    window.open(`/home?path=${encodeURIComponent(`cloudreve://${values.hash_id}@my`)}`, "_blank");
++  }, [values.hash_id]);
+ 
+   const removeAvatar = useCallback(() => {
+     setUser((prev) => ({ ...prev, avatar: undefined }));
+@@ -109,7 +111,6 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
+ 
+   return (
+     <Box component={"form"} ref={formRef} onSubmit={(e) => e.preventDefault()}>
+-      <ProDialog open={proOpen} onClose={() => setProOpen(false)} />
+       <Stack spacing={isMobile ? 2 : 3} direction={isMobile ? "column" : "row"}>
+         <Stack spacing={isMobile ? 2 : 3} direction={"column"} sx={{ minWidth: 200 }}>
+           <SettingForm title={t("user.avatar")} noContainer lgWidth={12}>
+@@ -150,11 +151,11 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
+           <Box>
+             <SecondaryButton
+               sx={{ mt: 1 }}
+-              onClick={() => setProOpen(true)}
++              onClick={openUserFiles}
+               variant="contained"
+               startIcon={<OpenInNew />}
+             >
+-              {t("user.openUserFiles")} <ProChip label="Pro" color="primary" size="small" />
++              {t("user.openUserFiles")}
+             </SecondaryButton>
+           </Box>
+         </Stack>
+-- 
+2.51.2.windows.1
+
