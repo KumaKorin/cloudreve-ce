@@ -135,6 +135,7 @@ git am /path/to/patches/frontend/*.patch
 | `0004` | Storage Policy Relocation & Email Filtering | Asynchronous file/directory cross-policy transfer; email provider whitelist/blacklist and sub-address protection |
 | `0005` | Granular Share Permissions Enforcement | Enforce evaluated permissions at DBFS entry points, prevent bypass by link password holders |
 | `0006` (backend) / `0005` (frontend) | Admin Read-only User File Browsing | Admins can browse/preview/download any user's files via `cloudreve://<uid>@my` (read-only); admins no longer bypass share permissions; the "Open user files" button no longer shows the Pro dialog |
+| `0006` (frontend) | Relocate Task Display & i18n Fix | Define missing `TaskType.relocate` enum entry so relocate tasks render proper title, icon, progress steps, and admin filter; preload storage policy options in task lists |
 
 ### Option 3: Step-by-Step Manual Build
 

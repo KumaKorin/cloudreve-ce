@@ -1,0 +1,96 @@
+From 6fe71680523f478ea8301c10d3656dcb4cb927fc Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Thu, 3 Dec 2026 00:17:04 +0800
+Subject: [PATCH] fix(task): define relocate TaskType and preload storage
+ policy options
+
+Add missing TaskType.relocate enum entry so relocate tasks render the correct title, icon, progress steps, and admin filter option instead of falling back to extract_archive. Also preload policyOptionCache in user and admin task lists so the target storage policy name resolves reliably.
+---
+ src/api/workflow.ts                            |  1 +
+ src/component/Admin/Task/TaskFilterPopover.tsx |  1 +
+ src/component/Admin/Task/TaskList.tsx          | 10 +++++++++-
+ src/component/Pages/Tasks/TaskList.tsx         |  7 +++++++
+ 4 files changed, 18 insertions(+), 1 deletion(-)
+
+diff --git a/src/api/workflow.ts b/src/api/workflow.ts
+index 351cb92..a7b11f1 100644
+--- a/src/api/workflow.ts
++++ b/src/api/workflow.ts
+@@ -127,6 +127,7 @@ export enum ListTaskCategory {
+ export enum TaskType {
+   create_archive = "create_archive",
+   extract_archive = "extract_archive",
++  relocate = "relocate",
+   remote_download = "remote_download",
+   media_metadata = "media_meta",
+   entity_recycle_routine = "entity_recycle_routine",
+diff --git a/src/component/Admin/Task/TaskFilterPopover.tsx b/src/component/Admin/Task/TaskFilterPopover.tsx
+index 67cb955..ac7b153 100644
+--- a/src/component/Admin/Task/TaskFilterPopover.tsx
++++ b/src/component/Admin/Task/TaskFilterPopover.tsx
+@@ -124,6 +124,7 @@ const TaskFilterPopover = ({
+             {[
+               TaskType.create_archive,
+               TaskType.extract_archive,
++              TaskType.relocate,
+               TaskType.remote_download,
+               TaskType.media_metadata,
+               TaskType.entity_recycle_routine,
+diff --git a/src/component/Admin/Task/TaskList.tsx b/src/component/Admin/Task/TaskList.tsx
+index 7e0440d..fdbc628 100644
+--- a/src/component/Admin/Task/TaskList.tsx
++++ b/src/component/Admin/Task/TaskList.tsx
+@@ -23,8 +23,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
+ import { useTranslation } from "react-i18next";
+ import { batchDeleteTasks, getTaskList } from "../../../api/api";
+ import { AdminListService, Task } from "../../../api/dashboard";
+-import { useAppDispatch } from "../../../redux/hooks";
++import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
+ import { confirmOperation } from "../../../redux/thunks/dialog";
++import { refreshPolicyOptions } from "../../../redux/thunks/settings";
+ import { NoWrapTableCell, SecondaryButton, StyledTableContainerPaper } from "../../Common/StyledComponents";
+ import ArrowSync from "../../Icons/ArrowSync";
+ import Broom from "../../Icons/Broom";
+@@ -51,7 +52,14 @@ const TaskList = () => {
+   const theme = useTheme();
+   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
+   const dispatch = useAppDispatch();
++  const policyOption = useAppSelector((state) => state.globalState.policyOptionCache);
+   const [loading, setLoading] = useState(true);
++
++  useEffect(() => {
++    if (!policyOption) {
++      dispatch(refreshPolicyOptions());
++    }
++  }, [policyOption, dispatch]);
+   const [tasks, setTasks] = useState<Task[]>([]);
+   const [page, setPage] = useQueryState(PageQuery, { defaultValue: "1" });
+   const [pageSize, setPageSize] = useQueryState(PageSizeQuery, {
+diff --git a/src/component/Pages/Tasks/TaskList.tsx b/src/component/Pages/Tasks/TaskList.tsx
+index 9cb77bd..7ad2e03 100644
+--- a/src/component/Pages/Tasks/TaskList.tsx
++++ b/src/component/Pages/Tasks/TaskList.tsx
+@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
+ import PageHeader from "../PageHeader.tsx";
+ import { getTasks } from "../../../api/api.ts";
+ import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
++import { refreshPolicyOptions } from "../../../redux/thunks/settings.ts";
+ import Nothing from "../../Common/Nothing.tsx";
+ import TaskCard from "./TaskCard.tsx";
+ import PageContainer from "../PageContainer.tsx";
+@@ -23,6 +24,12 @@ const TaskList = () => {
+   const [autoRefresh, setAutoRefresh] = useState(true);
+   const interval = React.useRef<NodeJS.Timeout>();
+ 
++  useEffect(() => {
++    if (!policyOption) {
++      dispatch(refreshPolicyOptions());
++    }
++  }, [policyOption, dispatch]);
++
+   useEffect(() => {
+     if (autoRefresh && !interval.current) {
+       interval.current = setInterval(() => {
+-- 
+2.52.0.windows.1
+
