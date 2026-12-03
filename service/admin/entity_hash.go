@@ -202,6 +202,7 @@ func (s *ListDuplicateEntitiesService) List(c *gin.Context) (*ListDuplicateEntit
 	entityMap := make(map[int]*ent.Entity, len(pageEntityIDs))
 	if len(pageEntityIDs) > 0 {
 		loadCtx := context.WithValue(c, inventory.LoadEntityFile{}, true)
+		loadCtx = context.WithValue(loadCtx, inventory.LoadFileUser{}, true)
 		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityStoragePolicy{}, true)
 		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityUser{}, true)
 		for p := 0; p >= 0; {
@@ -235,7 +236,9 @@ func (s *ListDuplicateEntitiesService) List(c *gin.Context) (*ListDuplicateEntit
 			files := make([]DuplicateEntityFile, 0, len(e.Edges.File))
 			for _, f := range e.Edges.File {
 				ownerEmail := ""
-				if e.Edges.User != nil && e.Edges.User.ID == f.OwnerID {
+				if f.Edges.Owner != nil {
+					ownerEmail = f.Edges.Owner.Email
+				} else if e.Edges.User != nil && e.Edges.User.ID == f.OwnerID {
 					ownerEmail = e.Edges.User.Email
 				}
 				files = append(files, DuplicateEntityFile{

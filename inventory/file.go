@@ -1140,7 +1140,7 @@ func (f *fileClient) GetEntitiesByIDs(ctx context.Context, ids []int, page int) 
 		return nil, -1, fmt.Errorf("page out of range")
 	}
 
-	res, err := f.client.Entity.Query().Where(groups[page]).All(ctx)
+	res, err := withEntityEagerLoading(ctx, f.client.Entity.Query().Where(groups[page])).All(ctx)
 	if err != nil {
 		return nil, page, err
 	}

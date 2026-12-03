@@ -1,8 +1,7 @@
-From 13efc67258b2ca31a4ad930bd4f801e6e5b12e2d Mon Sep 17 00:00:00 2001
+From ba64f95cc4efe08fad368b8b411992c2edb1550f Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
-Date: Thu, 3 Dec 2026 16:25:13 +0800
-Subject: [PATCH] feat(hash): add streaming SHA-256/SHA-1 queue, policy
- backfill, and duplicate blob detection
+Date: Thu, 3 Dec 2026 16:47:57 +0800
+Subject: [PATCH] feat(hash): add streaming SHA-256/SHA-1 queue, policy backfill, and duplicate blob detection
 
 - Store sha256/sha1 in Entity.Props JSON and save_sha256 in PolicySetting JSON (zero DB schema migration, fully backward-compatible with upstream Cloudreve).
 - Add dedicated in-memory SHA256Queue (QueueTypeSHA256) backed by queue.InMemoryTask so no custom rows are written to the DB tasks table.
@@ -11,22 +10,20 @@ Subject: [PATCH] feat(hash): add streaming SHA-256/SHA-1 queue, policy
 - Expose non-encrypted entity sha256/sha1 fields on explorer.Entity for file sidebar display.
 ---
  application/application.go           |   1 +
- application/dependency/dependency.go |  31 ++
- inventory/file.go                    |  50 ++++
+ application/dependency/dependency.go |  31 +++
+ inventory/file.go                    |  52 ++++-
  inventory/types/types.go             |   4 +
- pkg/filemanager/manager/sha256.go    | 420 +++++++++++++++++++++++++++
+ pkg/filemanager/manager/sha256.go    | 420 +++++++++++++++++++++++++++++++++++
  pkg/filemanager/manager/upload.go    |   2 +
  pkg/setting/provider.go              |  22 +-
  pkg/setting/types.go                 |   1 +
- routers/controllers/admin.go         |  31 ++
- routers/router.go                    |  16 +
- service/admin/entity_hash.go         | 280 ++++++++++++++++++
- service/admin/site.go                |  29 ++
+ routers/controllers/admin.go         |  31 +++
+ routers/router.go                    |  16 ++
+ service/admin/entity_hash.go         | 283 +++++++++++++++++++++++
+ service/admin/site.go                |  29 +++
  service/admin/task.go                |   9 +
  service/explorer/response.go         |  10 +
- 14 files changed, 901 insertions(+), 5 deletions(-)
- create mode 100644 pkg/filemanager/manager/sha256.go
- create mode 100644 service/admin/entity_hash.go
+ 14 files changed, 905 insertions(+), 6 deletions(-)
 
 diff --git a/application/application.go b/application/application.go
 index 0380872..61339e1 100644
@@ -104,7 +101,7 @@ index c228f39..838a18e 100644
  		wg.Add(1)
  		go func() {
 diff --git a/inventory/file.go b/inventory/file.go
-index b762c8f..e57a7dc 100644
+index b762c8f..b9e07df 100644
 --- a/inventory/file.go
 +++ b/inventory/file.go
 @@ -236,6 +236,14 @@ type FileClient interface {
@@ -122,6 +119,15 @@ index b762c8f..e57a7dc 100644
  }
  
  func NewFileClient(client *ent.Client, dbType conf.DBType, hasher hashid.Encoder) FileClient {
+@@ -1132,7 +1140,7 @@ func (f *fileClient) GetEntitiesByIDs(ctx context.Context, ids []int, page int)
+ 		return nil, -1, fmt.Errorf("page out of range")
+ 	}
+ 
+-	res, err := f.client.Entity.Query().Where(groups[page]).All(ctx)
++	res, err := withEntityEagerLoading(ctx, f.client.Entity.Query().Where(groups[page])).All(ctx)
+ 	if err != nil {
+ 		return nil, page, err
+ 	}
 @@ -1258,3 +1266,45 @@ func (f *fileClient) ListEntities(ctx context.Context, args *ListEntityParameter
  		},
  	}, nil
@@ -750,10 +756,10 @@ index 6564755..1b3f051 100644
  				share := admin.Group("share")
 diff --git a/service/admin/entity_hash.go b/service/admin/entity_hash.go
 new file mode 100644
-index 0000000..79208c7
+index 0000000..8f50eb0
 --- /dev/null
 +++ b/service/admin/entity_hash.go
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,283 @@
 +package admin
 +
 +import (
@@ -958,6 +964,7 @@ index 0000000..79208c7
 +	entityMap := make(map[int]*ent.Entity, len(pageEntityIDs))
 +	if len(pageEntityIDs) > 0 {
 +		loadCtx := context.WithValue(c, inventory.LoadEntityFile{}, true)
++		loadCtx = context.WithValue(loadCtx, inventory.LoadFileUser{}, true)
 +		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityStoragePolicy{}, true)
 +		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityUser{}, true)
 +		for p := 0; p >= 0; {
@@ -991,7 +998,9 @@ index 0000000..79208c7
 +			files := make([]DuplicateEntityFile, 0, len(e.Edges.File))
 +			for _, f := range e.Edges.File {
 +				ownerEmail := ""
-+				if e.Edges.User != nil && e.Edges.User.ID == f.OwnerID {
++				if f.Edges.Owner != nil {
++					ownerEmail = f.Edges.Owner.Email
++				} else if e.Edges.User != nil && e.Edges.User.ID == f.OwnerID {
 +					ownerEmail = e.Edges.User.Email
 +				}
 +				files = append(files, DuplicateEntityFile{
@@ -1150,6 +1159,3 @@ index 8a64910..008cd2f 100644
  	}
  }
  
--- 
-2.51.2.windows.1
-
