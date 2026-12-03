@@ -136,6 +136,7 @@ git am /path/to/patches/frontend/*.patch
 | `0005` | Granular Share Permissions Enforcement | Enforce evaluated permissions at DBFS entry points, prevent bypass by link password holders |
 | `0006` (backend) / `0005` (frontend) | Admin Read-only User File Browsing | Admins can browse/preview/download any user's files via `cloudreve://<uid>@my` (read-only); admins no longer bypass share permissions; the "Open user files" button no longer shows the Pro dialog |
 | `0006` (frontend) | Relocate Task Display & i18n Fix | Define missing `TaskType.relocate` enum entry so relocate tasks render proper title, icon, progress steps, and admin filter; preload storage policy options in task lists |
+| `0007` (backend) / `0007` (frontend) | Streaming SHA-256 / SHA-1 Queue & Duplicate Blob Monitor | Add dedicated in-memory `SHA256Queue` (`queue.InMemoryTask`, no DB `tasks` rows, no DB schema changes) to stream-compute SHA-256 & SHA-1 into `Entity.Props` for non-encrypted blobs; add per-policy toggle and existing-blob backfill button, dedicated Admin "Duplicate Blobs" monitor page (`/admin/duplicates`), and file sidebar hash display with one-click copy |
 
 ### Option 3: Step-by-Step Manual Build
 

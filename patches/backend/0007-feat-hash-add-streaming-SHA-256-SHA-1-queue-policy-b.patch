@@ -1,0 +1,1155 @@
+From 13efc67258b2ca31a4ad930bd4f801e6e5b12e2d Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Thu, 3 Dec 2026 16:25:13 +0800
+Subject: [PATCH] feat(hash): add streaming SHA-256/SHA-1 queue, policy
+ backfill, and duplicate blob detection
+
+- Store sha256/sha1 in Entity.Props JSON and save_sha256 in PolicySetting JSON (zero DB schema migration, fully backward-compatible with upstream Cloudreve).
+- Add dedicated in-memory SHA256Queue (QueueTypeSHA256) backed by queue.InMemoryTask so no custom rows are written to the DB tasks table.
+- Stream-compute SHA-256 and SHA-1 in a single pass via io.MultiWriter with a 32KB buffer (zero disk usage), skipping encrypted entities.
+- Add admin endpoints for per-policy in-memory backfill (GET/POST /admin/policy/sha256/backfill/:id) and read-only duplicate blob monitoring (POST /admin/entity/duplicates).
+- Expose non-encrypted entity sha256/sha1 fields on explorer.Entity for file sidebar display.
+---
+ application/application.go           |   1 +
+ application/dependency/dependency.go |  31 ++
+ inventory/file.go                    |  50 ++++
+ inventory/types/types.go             |   4 +
+ pkg/filemanager/manager/sha256.go    | 420 +++++++++++++++++++++++++++
+ pkg/filemanager/manager/upload.go    |   2 +
+ pkg/setting/provider.go              |  22 +-
+ pkg/setting/types.go                 |   1 +
+ routers/controllers/admin.go         |  31 ++
+ routers/router.go                    |  16 +
+ service/admin/entity_hash.go         | 280 ++++++++++++++++++
+ service/admin/site.go                |  29 ++
+ service/admin/task.go                |   9 +
+ service/explorer/response.go         |  10 +
+ 14 files changed, 901 insertions(+), 5 deletions(-)
+ create mode 100644 pkg/filemanager/manager/sha256.go
+ create mode 100644 service/admin/entity_hash.go
+
+diff --git a/application/application.go b/application/application.go
+index 0380872..61339e1 100644
+--- a/application/application.go
++++ b/application/application.go
+@@ -108,6 +108,7 @@ func (s *server) Start() error {
+ 		s.dep.EntityRecycleQueue(context.Background()).Start()
+ 		s.dep.IoIntenseQueue(context.Background()).Start()
+ 		s.dep.RemoteDownloadQueue(context.Background()).Start()
++		s.dep.SHA256Queue(context.Background()).Start()
+ 
+ 		// Start cron jobs
+ 		c, err := crontab.NewCron(context.Background(), s.dep)
+diff --git a/application/dependency/dependency.go b/application/dependency/dependency.go
+index c228f39..838a18e 100644
+--- a/application/dependency/dependency.go
++++ b/application/dependency/dependency.go
+@@ -128,6 +128,8 @@ type Dep interface {
+ 	IoIntenseQueue(ctx context.Context) queue.Queue
+ 	// RemoteDownloadQueue Get a singleton queue.Queue instance for remote download tasks.
+ 	RemoteDownloadQueue(ctx context.Context) queue.Queue
++	// SHA256Queue Get a singleton queue.Queue instance for streaming SHA-256 / SHA-1 extraction.
++	SHA256Queue(ctx context.Context) queue.Queue
+ 	// NodePool Get a singleton cluster.NodePool instance for node pool management.
+ 	NodePool(ctx context.Context) (cluster.NodePool, error)
+ 	// TaskRegistry Get a singleton queue.TaskRegistry instance for task registration.
+@@ -182,6 +184,7 @@ type dependency struct {
+ 	entityRecycleQueue    queue.Queue
+ 	slaveQueue            queue.Queue
+ 	remoteDownloadQueue   queue.Queue
++	sha256Queue           queue.Queue
+ 	queueReloadLocks      map[setting.QueueType]*sync.Mutex
+ 	ioIntenseQueueTask    queue.Task
+ 	mediaMeta             mediameta.Extractor
+@@ -646,6 +649,26 @@ func (d *dependency) ThumbQueue(ctx context.Context) queue.Queue {
+ 	})
+ }
+ 
++func (d *dependency) SHA256Queue(ctx context.Context) queue.Queue {
++	return d.queueWithReload(ctx, setting.QueueTypeSHA256, &d.sha256Queue, func() queue.Queue {
++		settings := d.SettingProvider()
++		queueSetting := settings.Queue(ctx, setting.QueueTypeSHA256)
++		var t inventory.TaskClient
++		if d.ConfigProvider().System().Mode == conf.MasterMode {
++			t = d.TaskClient()
++		}
++		return queue.New(d.Logger(), t, nil, d,
++			queue.WithBackoffFactor(queueSetting.BackoffFactor),
++			queue.WithMaxRetry(queueSetting.MaxRetry),
++			queue.WithBackoffMaxDuration(queueSetting.BackoffMaxDuration),
++			queue.WithRetryDelay(queueSetting.RetryDelay),
++			queue.WithWorkerCount(queueSetting.WorkerNum),
++			queue.WithName("SHA256Queue"),
++			queue.WithMaxTaskExecution(queueSetting.MaxExecution),
++		)
++	})
++}
++
+ func (d *dependency) MediaMetaQueue(ctx context.Context) queue.Queue {
+ 	return d.queueWithReload(ctx, setting.QueueTypeMediaMeta, &d.mediaMetaQueue, func() queue.Queue {
+ 		settings := d.SettingProvider()
+@@ -899,6 +922,14 @@ func (d *dependency) Shutdown(ctx context.Context) error {
+ 		}()
+ 	}
+ 
++	if d.sha256Queue != nil {
++		wg.Add(1)
++		go func() {
++			d.sha256Queue.Shutdown()
++			defer wg.Done()
++		}()
++	}
++
+ 	if d.ioIntenseQueue != nil {
+ 		wg.Add(1)
+ 		go func() {
+diff --git a/inventory/file.go b/inventory/file.go
+index b762c8f..e57a7dc 100644
+--- a/inventory/file.go
++++ b/inventory/file.go
+@@ -236,6 +236,14 @@ type FileClient interface {
+ 	UpdateModifiedAt(ctx context.Context, file *ent.File, modifiedAt time.Time) error
+ 	// DeleteAllMetadataByName deletes all metadata by a given name
+ 	DeleteAllMetadataByName(ctx context.Context, name string) error
++	// UpdateEntityProps atomically reads an entity's Props, applies updateFn, and saves it back.
++	UpdateEntityProps(ctx context.Context, entityID int, updateFn func(*types.EntityProps)) error
++	// ListVersionEntitiesByPolicyCursor lists version entities for a storage policy with ID > afterID.
++	ListVersionEntitiesByPolicyCursor(ctx context.Context, policyID int, afterID int, limit int) ([]*ent.Entity, error)
++	// CountVersionEntitiesByPolicy counts version entities for a storage policy.
++	CountVersionEntitiesByPolicy(ctx context.Context, policyID int) (int, error)
++	// ListVersionEntitiesForHashSummary lists version entities (optionally filtered by policyID) for duplicate detection.
++	ListVersionEntitiesForHashSummary(ctx context.Context, policyID int) ([]*ent.Entity, error)
+ }
+ 
+ func NewFileClient(client *ent.Client, dbType conf.DBType, hasher hashid.Encoder) FileClient {
+@@ -1258,3 +1266,45 @@ func (f *fileClient) ListEntities(ctx context.Context, args *ListEntityParameter
+ 		},
+ 	}, nil
+ }
++
++func (f *fileClient) UpdateEntityProps(ctx context.Context, entityID int, updateFn func(*types.EntityProps)) error {
++	e, err := f.client.Entity.Get(ctx, entityID)
++	if err != nil {
++		return err
++	}
++	props := &types.EntityProps{}
++	if e.Props != nil {
++		*props = *e.Props
++	}
++	updateFn(props)
++	return f.client.Entity.UpdateOneID(entityID).SetProps(props).Exec(ctx)
++}
++
++func (f *fileClient) ListVersionEntitiesByPolicyCursor(ctx context.Context, policyID int, afterID int, limit int) ([]*ent.Entity, error) {
++	return f.client.Entity.Query().
++		Where(
++			entity.Type(int(types.EntityTypeVersion)),
++			entity.StoragePolicyEntities(policyID),
++			entity.IDGT(afterID),
++		).
++		Order(ent.Asc(entity.FieldID)).
++		Limit(limit).
++		All(ctx)
++}
++
++func (f *fileClient) CountVersionEntitiesByPolicy(ctx context.Context, policyID int) (int, error) {
++	return f.client.Entity.Query().
++		Where(
++			entity.Type(int(types.EntityTypeVersion)),
++			entity.StoragePolicyEntities(policyID),
++		).
++		Count(ctx)
++}
++
++func (f *fileClient) ListVersionEntitiesForHashSummary(ctx context.Context, policyID int) ([]*ent.Entity, error) {
++	q := f.client.Entity.Query().Where(entity.Type(int(types.EntityTypeVersion)))
++	if policyID > 0 {
++		q = q.Where(entity.StoragePolicyEntities(policyID))
++	}
++	return q.Order(ent.Asc(entity.FieldID)).All(ctx)
++}
+diff --git a/inventory/types/types.go b/inventory/types/types.go
+index cd60ff8..e84a74e 100644
+--- a/inventory/types/types.go
++++ b/inventory/types/types.go
+@@ -102,6 +102,8 @@ type (
+ 		SourceAuth bool `json:"source_auth,omitempty"`
+ 		// QiniuUploadCdn whether to use CDN for Qiniu upload.
+ 		QiniuUploadCdn bool `json:"qiniu_upload_cdn,omitempty"`
++		// SaveSHA256 whether to stream-compute and save SHA-256 / SHA-1 hashes for non-encrypted entities.
++		SaveSHA256 bool `json:"save_sha256,omitempty"`
+ 		// ChunkConcurrency the number of chunks to upload concurrently.
+ 		ChunkConcurrency int `json:"chunk_concurrency,omitempty"`
+ 		// Whether to enable file encryption.
+@@ -180,6 +182,8 @@ type (
+ 	EntityProps struct {
+ 		UnlinkOnly      bool             `json:"unlink_only,omitempty"`
+ 		EncryptMetadata *EncryptMetadata `json:"encrypt_metadata,omitempty"`
++		SHA256          string           `json:"sha256,omitempty"`
++		SHA1            string           `json:"sha1,omitempty"`
+ 	}
+ 
+ 	Cipher string
+diff --git a/pkg/filemanager/manager/sha256.go b/pkg/filemanager/manager/sha256.go
+new file mode 100644
+index 0000000..aa48d30
+--- /dev/null
++++ b/pkg/filemanager/manager/sha256.go
+@@ -0,0 +1,420 @@
++package manager
++
++import (
++	"context"
++	"crypto/sha1"
++	"crypto/sha256"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"sync"
++	"time"
++
++	"github.com/cloudreve/Cloudreve/v4/application/dependency"
++	"github.com/cloudreve/Cloudreve/v4/ent"
++	"github.com/cloudreve/Cloudreve/v4/ent/task"
++	"github.com/cloudreve/Cloudreve/v4/inventory"
++	"github.com/cloudreve/Cloudreve/v4/inventory/types"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
++	"github.com/cloudreve/Cloudreve/v4/pkg/queue"
++	"github.com/cloudreve/Cloudreve/v4/pkg/setting"
++)
++
++const (
++	emptyFileSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
++	emptyFileSHA1   = "da39a3ee5e6b4b0d3255bfef95601890afd80709"
++	sha256BufSize   = 32 * 1024
++)
++
++var (
++	inFlightSHA256 sync.Map // map[int]struct{}
++
++	backfillMu     sync.RWMutex
++	backfillStates = make(map[int]*sha256BackfillEntry)
++)
++
++type (
++	// SHA256Task is an in-memory queue task (never persisted to DB tasks table)
++	// that stream-computes SHA-256 and SHA-1 for a non-encrypted version entity.
++	SHA256Task struct {
++		*queue.InMemoryTask
++		entityID  int
++		cancelCtx context.Context
++		onDone    func(skipped bool, err error)
++		doneOnce  sync.Once
++	}
++
++	SHA256BackfillStatus struct {
++		PolicyID   int        `json:"policy_id"`
++		Status     string     `json:"status"` // idle, running, completed, cancelled, error
++		Total      int        `json:"total"`
++		Processed  int        `json:"processed"`
++		Skipped    int        `json:"skipped"`
++		Failed     int        `json:"failed"`
++		LastError  string     `json:"last_error,omitempty"`
++		StartedAt  *time.Time `json:"started_at,omitempty"`
++		FinishedAt *time.Time `json:"finished_at,omitempty"`
++	}
++
++	sha256BackfillEntry struct {
++		mu     sync.Mutex
++		status SHA256BackfillStatus
++		cancel context.CancelFunc
++	}
++)
++
++// NewSHA256Task creates a new in-memory SHA-256/SHA-1 extraction task.
++func NewSHA256Task(ctx context.Context, entityID int, cancelCtx context.Context, onDone func(skipped bool, err error)) *SHA256Task {
++	return &SHA256Task{
++		InMemoryTask: &queue.InMemoryTask{
++			DBTask: &queue.DBTask{
++				Task: &ent.Task{
++					Type:          "sha256_extract",
++					CorrelationID: logging.CorrelationID(ctx),
++					PublicState:   &types.TaskPublicState{},
++				},
++			},
++		},
++		entityID:  entityID,
++		cancelCtx: cancelCtx,
++		onDone:    onDone,
++	}
++}
++
++func (t *SHA256Task) notifyDone(skipped bool, err error) {
++	if t.onDone != nil {
++		t.doneOnce.Do(func() {
++			t.onDone(skipped, err)
++		})
++	}
++}
++
++func (t *SHA256Task) OnError(err error, d time.Duration) {
++	t.InMemoryTask.OnError(err, d)
++	t.notifyDone(false, err)
++}
++
++func (t *SHA256Task) Do(ctx context.Context) (task.Status, error) {
++	runCtx := ctx
++	var cancel context.CancelFunc
++	if t.cancelCtx != nil {
++		select {
++		case <-t.cancelCtx.Done():
++			t.notifyDone(false, t.cancelCtx.Err())
++			return task.StatusCompleted, nil
++		default:
++		}
++		runCtx, cancel = context.WithCancel(ctx)
++		defer cancel()
++		go func() {
++			select {
++			case <-t.cancelCtx.Done():
++				cancel()
++			case <-runCtx.Done():
++			}
++		}()
++	}
++
++	if _, loaded := inFlightSHA256.LoadOrStore(t.entityID, struct{}{}); loaded {
++		t.notifyDone(true, nil)
++		return task.StatusCompleted, nil
++	}
++	defer inFlightSHA256.Delete(t.entityID)
++
++	dep := dependency.FromContext(ctx)
++	if dep == nil {
++		err := errors.New("dependency missing in context")
++		t.notifyDone(false, err)
++		return task.StatusError, fmt.Errorf("%s (%w)", err, queue.CriticalErr)
++	}
++
++	skipped, err := computeAndSaveEntityHashes(runCtx, dep, t.entityID)
++	if err != nil {
++		if t.cancelCtx != nil && t.cancelCtx.Err() != nil {
++			t.notifyDone(false, t.cancelCtx.Err())
++			return task.StatusCompleted, nil
++		}
++		return task.StatusError, err
++	}
++
++	t.notifyDone(skipped, nil)
++	return task.StatusCompleted, nil
++}
++
++func computeAndSaveEntityHashes(ctx context.Context, dep dependency.Dep, entityID int) (bool, error) {
++	loadCtx := context.WithValue(ctx, inventory.LoadEntityStoragePolicy{}, true)
++	entEntity, err := dep.FileClient().GetEntityByID(loadCtx, entityID)
++	if err != nil {
++		if ent.IsNotFound(err) {
++			return true, nil
++		}
++		return false, fmt.Errorf("failed to load entity %d: %w", entityID, err)
++	}
++
++	if entEntity.Type != int(types.EntityTypeVersion) || entEntity.ReferenceCount <= 0 {
++		return true, nil
++	}
++	if entEntity.Props != nil {
++		if entEntity.Props.EncryptMetadata != nil {
++			return true, nil
++		}
++		if entEntity.Props.SHA256 != "" && entEntity.Props.SHA1 != "" {
++			return true, nil
++		}
++	}
++
++	var sha256Hex, sha1Hex string
++	if entEntity.Size == 0 {
++		sha256Hex = emptyFileSHA256
++		sha1Hex = emptyFileSHA1
++	} else {
++		fm := NewFileManager(dep, nil).(*manager)
++		opts := []fs.Option{fs.WithEntity(fs.NewEntity(entEntity))}
++		policy := entEntity.Edges.StoragePolicy
++		if policy == nil && entEntity.StoragePolicyEntities > 0 {
++			policy, err = dep.StoragePolicyClient().GetPolicyByID(ctx, entEntity.StoragePolicyEntities)
++			if err != nil {
++				return false, fmt.Errorf("failed to load storage policy %d for entity %d: %w", entEntity.StoragePolicyEntities, entityID, err)
++			}
++		}
++		if policy != nil {
++			opts = append(opts, fs.WithPolicy(policy))
++		}
++		es, err := fm.GetEntitySource(ctx, entEntity.ID, opts...)
++		if err != nil {
++			return false, fmt.Errorf("failed to get entity source for %d: %w", entityID, err)
++		}
++		defer es.Close()
++
++		h256 := sha256.New()
++		h1 := sha1.New()
++		buf := make([]byte, sha256BufSize)
++		if _, err := io.CopyBuffer(io.MultiWriter(h256, h1), es, buf); err != nil {
++			return false, fmt.Errorf("failed to stream hash entity %d: %w", entityID, err)
++		}
++
++		sha256Hex = hex.EncodeToString(h256.Sum(nil))
++		sha1Hex = hex.EncodeToString(h1.Sum(nil))
++	}
++
++	if err := dep.FileClient().UpdateEntityProps(ctx, entityID, func(p *types.EntityProps) {
++		p.SHA256 = sha256Hex
++		p.SHA1 = sha1Hex
++	}); err != nil {
++		return false, fmt.Errorf("failed to save hashes for entity %d: %w", entityID, err)
++	}
++
++	return false, nil
++}
++
++// sha256ForNewEntity queues an in-memory SHA-256/SHA-1 extraction task after a new entity is uploaded.
++func (m *manager) sha256ForNewEntity(ctx context.Context, session *fs.UploadSession) {
++	if session == nil || session.Policy == nil || !session.Policy.Settings.SaveSHA256 {
++		return
++	}
++	if session.EncryptMetadata != nil || session.EntityID <= 0 {
++		return
++	}
++	if session.Props != nil && session.Props.EntityType != nil && *session.Props.EntityType != types.EntityTypeVersion {
++		return
++	}
++
++	t := NewSHA256Task(ctx, session.EntityID, nil, nil)
++	if err := m.dep.SHA256Queue(ctx).QueueTask(ctx, t); err != nil {
++		m.l.Warning("Failed to queue SHA-256 extraction task for entity %d: %s", session.EntityID, err)
++	}
++}
++
++// GetSHA256BackfillStatus returns the current in-memory backfill status for a storage policy.
++func GetSHA256BackfillStatus(policyID int) SHA256BackfillStatus {
++	backfillMu.RLock()
++	entry, ok := backfillStates[policyID]
++	backfillMu.RUnlock()
++	if !ok {
++		return SHA256BackfillStatus{
++			PolicyID: policyID,
++			Status:   "idle",
++		}
++	}
++
++	entry.mu.Lock()
++	defer entry.mu.Unlock()
++	return entry.status
++}
++
++// CancelSHA256Backfill cancels a running backfill for a storage policy.
++func CancelSHA256Backfill(policyID int) SHA256BackfillStatus {
++	backfillMu.RLock()
++	entry, ok := backfillStates[policyID]
++	backfillMu.RUnlock()
++	if !ok {
++		return SHA256BackfillStatus{
++			PolicyID: policyID,
++			Status:   "idle",
++		}
++	}
++
++	entry.mu.Lock()
++	if entry.cancel != nil && entry.status.Status == "running" {
++		entry.cancel()
++	}
++	st := entry.status
++	entry.mu.Unlock()
++	return st
++}
++
++// StartSHA256Backfill starts an in-memory backfill coordinator for all non-encrypted version entities
++// in the given storage policy that do not yet have SHA-256 / SHA-1 hashes.
++func StartSHA256Backfill(dep dependency.Dep, policyID int) (SHA256BackfillStatus, error) {
++	backfillMu.Lock()
++	if existing, ok := backfillStates[policyID]; ok {
++		existing.mu.Lock()
++		if existing.status.Status == "running" {
++			st := existing.status
++			existing.mu.Unlock()
++			backfillMu.Unlock()
++			return st, nil
++		}
++		existing.mu.Unlock()
++	}
++
++	now := time.Now()
++	bgCtx, cancel := context.WithCancel(context.Background())
++	entry := &sha256BackfillEntry{
++		status: SHA256BackfillStatus{
++			PolicyID:  policyID,
++			Status:    "running",
++			StartedAt: &now,
++		},
++		cancel: cancel,
++	}
++	backfillStates[policyID] = entry
++	backfillMu.Unlock()
++
++	go runSHA256Backfill(bgCtx, dep, policyID, entry)
++
++	entry.mu.Lock()
++	st := entry.status
++	entry.mu.Unlock()
++	return st, nil
++}
++
++func runSHA256Backfill(ctx context.Context, dep dependency.Dep, policyID int, entry *sha256BackfillEntry) {
++	logger := dep.Logger()
++	fileClient := dep.FileClient()
++
++	total, err := fileClient.CountVersionEntitiesByPolicy(ctx, policyID)
++	if err != nil {
++		now := time.Now()
++		entry.mu.Lock()
++		entry.status.Status = "error"
++		entry.status.LastError = err.Error()
++		entry.status.FinishedAt = &now
++		entry.mu.Unlock()
++		return
++	}
++
++	entry.mu.Lock()
++	entry.status.Total = total
++	entry.mu.Unlock()
++
++	qSetting := dep.SettingProvider().Queue(ctx, setting.QueueTypeSHA256)
++	maxInFlight := qSetting.WorkerNum * 2
++	if maxInFlight < 2 {
++		maxInFlight = 2
++	}
++	sem := make(chan struct{}, maxInFlight)
++	var wg sync.WaitGroup
++
++	afterID := 0
++	const pageSize = 100
++	for {
++		if ctx.Err() != nil {
++			break
++		}
++
++		entities, err := fileClient.ListVersionEntitiesByPolicyCursor(ctx, policyID, afterID, pageSize)
++		if err != nil {
++			entry.mu.Lock()
++			entry.status.LastError = err.Error()
++			entry.mu.Unlock()
++			logger.Warning("SHA-256 backfill cursor query failed for policy %d: %s", policyID, err)
++			break
++		}
++		if len(entities) == 0 {
++			break
++		}
++
++		for _, e := range entities {
++			afterID = e.ID
++			if ctx.Err() != nil {
++				break
++			}
++
++			// Fast-skip encrypted or already-hashed entities without touching the queue.
++			if e.ReferenceCount <= 0 ||
++				(e.Props != nil && (e.Props.EncryptMetadata != nil || (e.Props.SHA256 != "" && e.Props.SHA1 != ""))) {
++				entry.mu.Lock()
++				entry.status.Skipped++
++				entry.mu.Unlock()
++				continue
++			}
++
++			select {
++			case sem <- struct{}{}:
++			case <-ctx.Done():
++				break
++			}
++			if ctx.Err() != nil {
++				break
++			}
++
++			wg.Add(1)
++			entityID := e.ID
++			t := NewSHA256Task(ctx, entityID, ctx, func(skipped bool, taskErr error) {
++				defer func() {
++					<-sem
++					wg.Done()
++				}()
++				entry.mu.Lock()
++				defer entry.mu.Unlock()
++				if taskErr != nil {
++					if !errors.Is(taskErr, context.Canceled) {
++						entry.status.Failed++
++						entry.status.LastError = taskErr.Error()
++					}
++					return
++				}
++				if skipped {
++					entry.status.Skipped++
++				} else {
++					entry.status.Processed++
++				}
++			})
++
++			if err := dep.SHA256Queue(ctx).QueueTask(ctx, t); err != nil {
++				<-sem
++				wg.Done()
++				entry.mu.Lock()
++				entry.status.Failed++
++				entry.status.LastError = err.Error()
++				entry.mu.Unlock()
++				logger.Warning("SHA-256 backfill failed to queue entity %d: %s", entityID, err)
++			}
++		}
++	}
++
++	wg.Wait()
++
++	now := time.Now()
++	entry.mu.Lock()
++	if ctx.Err() != nil {
++		entry.status.Status = "cancelled"
++	} else {
++		entry.status.Status = "completed"
++	}
++	entry.status.FinishedAt = &now
++	entry.mu.Unlock()
++}
+diff --git a/pkg/filemanager/manager/upload.go b/pkg/filemanager/manager/upload.go
+index f42d266..5e5ccce 100644
+--- a/pkg/filemanager/manager/upload.go
++++ b/pkg/filemanager/manager/upload.go
+@@ -536,6 +536,8 @@ func (m *manager) onNewEntityUploaded(ctx context.Context, session *fs.UploadSes
+ 		m.mediaMetaForNewEntity(ctx, session, d)
+ 		// Submit full text index task for new entity
+ 		m.fullTextIndexForNewEntity(ctx, session, owner)
++		// Submit in-memory SHA-256 / SHA-1 extraction task for new entity
++		m.sha256ForNewEntity(ctx, session)
+ 	}
+ }
+ 
+diff --git a/pkg/setting/provider.go b/pkg/setting/provider.go
+index 0e06eb9..dde89f8 100644
+--- a/pkg/setting/provider.go
++++ b/pkg/setting/provider.go
+@@ -668,12 +668,24 @@ func (s *settingProvider) FTSChunkSize(ctx context.Context) int {
+ 
+ func (s *settingProvider) Queue(ctx context.Context, queueType QueueType) *QueueSetting {
+ 	queueTypeStr := string(queueType)
++	defaultWorkerNum := 15
++	defaultMaxExecution := 86400
++	defaultBackoffFactor := float64(4)
++	defaultBackoffMaxDuration := 3600
++	defaultMaxRetry := 5
++	if queueType == QueueTypeSHA256 {
++		defaultWorkerNum = 2
++		defaultMaxExecution = 3600
++		defaultBackoffFactor = 2
++		defaultBackoffMaxDuration = 300
++		defaultMaxRetry = 2
++	}
+ 	return &QueueSetting{
+-		WorkerNum:          s.getInt(ctx, "queue_"+queueTypeStr+"_worker_num", 15),
+-		MaxExecution:       time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_max_execution", 86400)) * time.Second,
+-		BackoffFactor:      s.getFloat64(ctx, "queue_"+queueTypeStr+"_backoff_factor", 4),
+-		BackoffMaxDuration: time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_backoff_max_duration", 3600)) * time.Second,
+-		MaxRetry:           s.getInt(ctx, "queue_"+queueTypeStr+"_max_retry", 5),
++		WorkerNum:          s.getInt(ctx, "queue_"+queueTypeStr+"_worker_num", defaultWorkerNum),
++		MaxExecution:       time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_max_execution", defaultMaxExecution)) * time.Second,
++		BackoffFactor:      s.getFloat64(ctx, "queue_"+queueTypeStr+"_backoff_factor", defaultBackoffFactor),
++		BackoffMaxDuration: time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_backoff_max_duration", defaultBackoffMaxDuration)) * time.Second,
++		MaxRetry:           s.getInt(ctx, "queue_"+queueTypeStr+"_max_retry", defaultMaxRetry),
+ 		RetryDelay:         time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_retry_delay", 5)) * time.Second,
+ 	}
+ }
+diff --git a/pkg/setting/types.go b/pkg/setting/types.go
+index 7c9b975..8835eac 100644
+--- a/pkg/setting/types.go
++++ b/pkg/setting/types.go
+@@ -103,6 +103,7 @@ var (
+ 	QueueTypeEntityRecycle  = QueueType("recycle")
+ 	QueueTypeSlave          = QueueType("slave")
+ 	QueueTypeRemoteDownload = QueueType("remote_download")
++	QueueTypeSHA256         = QueueType("sha256")
+ )
+ 
+ type CronType string
+diff --git a/routers/controllers/admin.go b/routers/controllers/admin.go
+index 37dfc5b..e7d9f9b 100644
+--- a/routers/controllers/admin.go
++++ b/routers/controllers/admin.go
+@@ -664,3 +664,34 @@ func AdminBatchDeleteOAuthClient(c *gin.Context) {
+ 	}
+ 	c.JSON(200, serializer.Response{})
+ }
++
++func AdminGetPolicySHA256BackfillStatus(c *gin.Context) {
++	idService := ParametersFromContext[*admin.SingleStoragePolicyService](c, admin.GetStoragePolicyParamCtx{})
++	res, err := admin.GetPolicySHA256BackfillStatus(idService.ID)
++	if err != nil {
++		c.JSON(200, serializer.Err(c, err))
++		return
++	}
++	c.JSON(200, serializer.Response{Data: res})
++}
++
++func AdminPolicySHA256Backfill(c *gin.Context) {
++	idService := ParametersFromContext[*admin.SingleStoragePolicyService](c, admin.GetStoragePolicyParamCtx{})
++	service := ParametersFromContext[*admin.PolicySHA256BackfillActionService](c, admin.PolicySHA256BackfillActionParamCtx{})
++	res, err := service.Execute(c, idService.ID)
++	if err != nil {
++		c.JSON(200, serializer.Err(c, err))
++		return
++	}
++	c.JSON(200, serializer.Response{Data: res})
++}
++
++func AdminListDuplicateEntities(c *gin.Context) {
++	service := ParametersFromContext[*admin.ListDuplicateEntitiesService](c, admin.ListDuplicateEntitiesParamCtx{})
++	res, err := service.List(c)
++	if err != nil {
++		c.JSON(200, serializer.Err(c, err))
++		return
++	}
++	c.JSON(200, serializer.Response{Data: res})
++}
+diff --git a/routers/router.go b/routers/router.go
+index 6564755..1b3f051 100644
+--- a/routers/router.go
++++ b/routers/router.go
+@@ -1078,6 +1078,17 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
+ 						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
+ 						controllers.AdminDeletePolicy,
+ 					)
++					// 查询/触发存量 SHA-256 补齐
++					policy.GET("sha256/backfill/:id",
++						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
++						controllers.AdminGetPolicySHA256BackfillStatus,
++					)
++					policy.POST("sha256/backfill/:id",
++						middleware.RequiredScopes(types.ScopeAdminWrite),
++						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
++						controllers.FromJSON[adminsvc.PolicySHA256BackfillActionService](adminsvc.PolicySHA256BackfillActionParamCtx{}),
++						controllers.AdminPolicySHA256Backfill,
++					)
+ 				}
+ 
+ 				node := admin.Group("node")
+@@ -1249,6 +1260,11 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
+ 						controllers.FromUri[adminsvc.SingleEntityService](adminsvc.SingleEntityParamCtx{}),
+ 						controllers.AdminGetEntityUrl,
+ 					)
++					// List duplicate blobs by SHA-256
++					entity.POST("duplicates",
++						controllers.FromJSON[adminsvc.ListDuplicateEntitiesService](adminsvc.ListDuplicateEntitiesParamCtx{}),
++						controllers.AdminListDuplicateEntities,
++					)
+ 				}
+ 
+ 				share := admin.Group("share")
+diff --git a/service/admin/entity_hash.go b/service/admin/entity_hash.go
+new file mode 100644
+index 0000000..79208c7
+--- /dev/null
++++ b/service/admin/entity_hash.go
+@@ -0,0 +1,280 @@
++package admin
++
++import (
++	"context"
++	"sort"
++	"time"
++
++	"github.com/cloudreve/Cloudreve/v4/application/dependency"
++	"github.com/cloudreve/Cloudreve/v4/ent"
++	"github.com/cloudreve/Cloudreve/v4/inventory"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
++	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
++	"github.com/gin-gonic/gin"
++)
++
++type (
++	PolicySHA256BackfillActionService struct {
++		Action string `json:"action" binding:"required,oneof=start cancel"`
++	}
++	PolicySHA256BackfillActionParamCtx struct{}
++
++	ListDuplicateEntitiesService struct {
++		PolicyID int `json:"policy_id"`
++		Page     int `json:"page"`
++		PageSize int `json:"page_size"`
++	}
++	ListDuplicateEntitiesParamCtx struct{}
++
++	DuplicateEntityFile struct {
++		ID      int    `json:"id"`
++		Name    string `json:"name"`
++		OwnerID int    `json:"owner_id"`
++		Owner   string `json:"owner_email,omitempty"`
++	}
++
++	DuplicateEntityItem struct {
++		ID             int                   `json:"id"`
++		Source         string                `json:"source"`
++		Size           int64                 `json:"size"`
++		ReferenceCount int                   `json:"reference_count"`
++		StoragePolicy  int                   `json:"storage_policy_id"`
++		PolicyName     string                `json:"policy_name,omitempty"`
++		CreatedAt      time.Time             `json:"created_at"`
++		Files          []DuplicateEntityFile `json:"files"`
++	}
++
++	DuplicateEntityGroup struct {
++		SHA256          string                `json:"sha256"`
++		SHA1            string                `json:"sha1,omitempty"`
++		Size            int64                 `json:"size"`
++		StoragePolicyID int                   `json:"storage_policy_id"`
++		PolicyName      string                `json:"policy_name,omitempty"`
++		Count           int                   `json:"count"`
++		ReclaimableSize int64                 `json:"reclaimable_size"`
++		Entities        []DuplicateEntityItem `json:"entities"`
++	}
++
++	DuplicateEntitiesSummary struct {
++		TotalGroups            int   `json:"total_groups"`
++		TotalRedundantEntities int   `json:"total_redundant_entities"`
++		ReclaimableSize        int64 `json:"reclaimable_size"`
++		HashedEntities         int   `json:"hashed_entities"`
++		UnhashedEntities       int   `json:"unhashed_entities"`
++		EncryptedEntities      int   `json:"encrypted_entities"`
++	}
++
++	ListDuplicateEntitiesResponse struct {
++		Summary    DuplicateEntitiesSummary    `json:"summary"`
++		Groups     []DuplicateEntityGroup      `json:"groups"`
++		Pagination inventory.PaginationResults `json:"pagination"`
++	}
++)
++
++func GetPolicySHA256BackfillStatus(policyID int) (manager.SHA256BackfillStatus, error) {
++	return manager.GetSHA256BackfillStatus(policyID), nil
++}
++
++func (s *PolicySHA256BackfillActionService) Execute(c *gin.Context, policyID int) (manager.SHA256BackfillStatus, error) {
++	dep := dependency.FromContext(c)
++
++	if s.Action == "cancel" {
++		return manager.CancelSHA256Backfill(policyID), nil
++	}
++
++	// Verify storage policy exists
++	if _, err := dep.StoragePolicyClient().GetPolicyByID(c, policyID); err != nil {
++		return manager.SHA256BackfillStatus{}, serializer.NewError(serializer.CodeNotFound, "Storage policy not found", err)
++	}
++
++	st, err := manager.StartSHA256Backfill(dep, policyID)
++	if err != nil {
++		return manager.SHA256BackfillStatus{}, serializer.NewError(serializer.CodeInternalSetting, "Failed to start SHA-256 backfill", err)
++	}
++	return st, nil
++}
++
++func (s *ListDuplicateEntitiesService) List(c *gin.Context) (*ListDuplicateEntitiesResponse, error) {
++	dep := dependency.FromContext(c)
++	fileClient := dep.FileClient()
++
++	pageSize := s.PageSize
++	if pageSize <= 0 || pageSize > 100 {
++		pageSize = 20
++	}
++	page := s.Page
++	if page < 0 {
++		page = 0
++	}
++
++	entities, err := fileClient.ListVersionEntitiesForHashSummary(c, s.PolicyID)
++	if err != nil {
++		return nil, serializer.NewError(serializer.CodeDBError, "Failed to query entities", err)
++	}
++
++	type groupKey struct {
++		policyID int
++		size     int64
++		sha256   string
++	}
++
++	summary := DuplicateEntitiesSummary{}
++	grouped := make(map[groupKey][]*ent.Entity)
++	for _, e := range entities {
++		if e.ReferenceCount <= 0 {
++			continue
++		}
++		if e.Props != nil && e.Props.EncryptMetadata != nil {
++			summary.EncryptedEntities++
++			continue
++		}
++		if e.Props == nil || e.Props.SHA256 == "" {
++			summary.UnhashedEntities++
++			continue
++		}
++		summary.HashedEntities++
++		k := groupKey{
++			policyID: e.StoragePolicyEntities,
++			size:     e.Size,
++			sha256:   e.Props.SHA256,
++		}
++		grouped[k] = append(grouped[k], e)
++	}
++
++	type rawGroup struct {
++		key             groupKey
++		sha1            string
++		reclaimableSize int64
++		entityIDs       []int
++	}
++
++	dupGroups := make([]rawGroup, 0)
++	for k, list := range grouped {
++		if len(list) < 2 {
++			continue
++		}
++		reclaimable := k.size * int64(len(list)-1)
++		summary.TotalGroups++
++		summary.TotalRedundantEntities += len(list) - 1
++		summary.ReclaimableSize += reclaimable
++
++		ids := make([]int, 0, len(list))
++		sha1Val := ""
++		for _, item := range list {
++			ids = append(ids, item.ID)
++			if sha1Val == "" && item.Props != nil {
++				sha1Val = item.Props.SHA1
++			}
++		}
++		dupGroups = append(dupGroups, rawGroup{
++			key:             k,
++			sha1:            sha1Val,
++			reclaimableSize: reclaimable,
++			entityIDs:       ids,
++		})
++	}
++
++	// Sort by reclaimable space descending, then by count descending
++	sort.Slice(dupGroups, func(i, j int) bool {
++		if dupGroups[i].reclaimableSize != dupGroups[j].reclaimableSize {
++			return dupGroups[i].reclaimableSize > dupGroups[j].reclaimableSize
++		}
++		return len(dupGroups[i].entityIDs) > len(dupGroups[j].entityIDs)
++	})
++
++	totalGroups := len(dupGroups)
++	start := page * pageSize
++	end := start + pageSize
++	if start > totalGroups {
++		start = totalGroups
++	}
++	if end > totalGroups {
++		end = totalGroups
++	}
++	pageGroups := dupGroups[start:end]
++
++	// Eager-load full entity details (files, owner, policy) ONLY for the current page
++	pageEntityIDs := make([]int, 0)
++	for _, g := range pageGroups {
++		pageEntityIDs = append(pageEntityIDs, g.entityIDs...)
++	}
++
++	entityMap := make(map[int]*ent.Entity, len(pageEntityIDs))
++	if len(pageEntityIDs) > 0 {
++		loadCtx := context.WithValue(c, inventory.LoadEntityFile{}, true)
++		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityStoragePolicy{}, true)
++		loadCtx = context.WithValue(loadCtx, inventory.LoadEntityUser{}, true)
++		for p := 0; p >= 0; {
++			batch, nextPage, batchErr := fileClient.GetEntitiesByIDs(loadCtx, pageEntityIDs, p)
++			if batchErr != nil {
++				break
++			}
++			for _, e := range batch {
++				entityMap[e.ID] = e
++			}
++			p = nextPage
++		}
++	}
++
++	resGroups := make([]DuplicateEntityGroup, 0, len(pageGroups))
++	for _, g := range pageGroups {
++		items := make([]DuplicateEntityItem, 0, len(g.entityIDs))
++		policyName := ""
++		for _, eid := range g.entityIDs {
++			e, ok := entityMap[eid]
++			if !ok {
++				continue
++			}
++			pName := ""
++			if e.Edges.StoragePolicy != nil {
++				pName = e.Edges.StoragePolicy.Name
++				if policyName == "" {
++					policyName = pName
++				}
++			}
++			files := make([]DuplicateEntityFile, 0, len(e.Edges.File))
++			for _, f := range e.Edges.File {
++				ownerEmail := ""
++				if e.Edges.User != nil && e.Edges.User.ID == f.OwnerID {
++					ownerEmail = e.Edges.User.Email
++				}
++				files = append(files, DuplicateEntityFile{
++					ID:      f.ID,
++					Name:    f.Name,
++					OwnerID: f.OwnerID,
++					Owner:   ownerEmail,
++				})
++			}
++			items = append(items, DuplicateEntityItem{
++				ID:             e.ID,
++				Source:         e.Source,
++				Size:           e.Size,
++				ReferenceCount: e.ReferenceCount,
++				StoragePolicy:  e.StoragePolicyEntities,
++				PolicyName:     pName,
++				CreatedAt:      e.CreatedAt,
++				Files:          files,
++			})
++		}
++		resGroups = append(resGroups, DuplicateEntityGroup{
++			SHA256:          g.key.sha256,
++			SHA1:            g.sha1,
++			Size:            g.key.size,
++			StoragePolicyID: g.key.policyID,
++			PolicyName:      policyName,
++			Count:           len(items),
++			ReclaimableSize: g.reclaimableSize,
++			Entities:        items,
++		})
++	}
++
++	return &ListDuplicateEntitiesResponse{
++		Summary: summary,
++		Groups:  resGroups,
++		Pagination: inventory.PaginationResults{
++			TotalItems: totalGroups,
++			Page:       page,
++			PageSize:   pageSize,
++		},
++	}, nil
++}
+diff --git a/service/admin/site.go b/service/admin/site.go
+index 20498fa..2747e61 100644
+--- a/service/admin/site.go
++++ b/service/admin/site.go
+@@ -200,6 +200,23 @@ func (s *GetSettingService) GetSetting(c *gin.Context) (map[string]string, error
+ 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get settings", err)
+ 	}
+ 
++	// Fill default values for queue_sha256_* if not yet persisted in DB.
++	sha256Defaults := map[string]string{
++		"queue_sha256_worker_num":           "2",
++		"queue_sha256_max_execution":        "3600",
++		"queue_sha256_backoff_factor":       "2",
++		"queue_sha256_backoff_max_duration": "300",
++		"queue_sha256_max_retry":            "2",
++		"queue_sha256_retry_delay":          "5",
++	}
++	for _, k := range s.Keys {
++		if defVal, ok := sha256Defaults[k]; ok {
++			if _, exists := res[k]; !exists {
++				res[k] = defVal
++			}
++		}
++	}
++
+ 	return res, nil
+ }
+ 
+@@ -244,6 +261,12 @@ var (
+ 		"queue_thumb_backoff_max_duration":           thumbQueuePostProcessor,
+ 		"queue_thumb_max_retry":                      thumbQueuePostProcessor,
+ 		"queue_thumb_retry_delay":                    thumbQueuePostProcessor,
++		"queue_sha256_worker_num":                    sha256QueuePostProcessor,
++		"queue_sha256_max_execution":                 sha256QueuePostProcessor,
++		"queue_sha256_backoff_factor":                sha256QueuePostProcessor,
++		"queue_sha256_backoff_max_duration":          sha256QueuePostProcessor,
++		"queue_sha256_max_retry":                     sha256QueuePostProcessor,
++		"queue_sha256_retry_delay":                   sha256QueuePostProcessor,
+ 		"queue_recycle_worker_num":                   entityRecycleQueuePostProcessor,
+ 		"queue_recycle_max_execution":                entityRecycleQueuePostProcessor,
+ 		"queue_recycle_backoff_factor":               entityRecycleQueuePostProcessor,
+@@ -413,6 +436,12 @@ func thumbQueuePostProcessor(ctx context.Context, settings map[string]string) er
+ 	return nil
+ }
+ 
++func sha256QueuePostProcessor(ctx context.Context, settings map[string]string) error {
++	dep := dependency.FromContext(ctx)
++	dep.SHA256Queue(context.WithValue(ctx, dependency.ReloadCtx{}, true)).Start()
++	return nil
++}
++
+ func secretKeyPostProcessor(ctx context.Context, settings map[string]string) error {
+ 	dep := dependency.FromContext(ctx)
+ 	dep.KV().Delete(manager.EntityUrlCacheKeyPrefix)
+diff --git a/service/admin/task.go b/service/admin/task.go
+index c6811bc..652bba3 100644
+--- a/service/admin/task.go
++++ b/service/admin/task.go
+@@ -27,6 +27,7 @@ func GetQueueMetrics(c *gin.Context) ([]QueueMetric, error) {
+ 	ioIntense := dep.IoIntenseQueue(c)
+ 	remoteDownload := dep.RemoteDownloadQueue(c)
+ 	thumb := dep.ThumbQueue(c)
++	sha256Queue := dep.SHA256Queue(c)
+ 
+ 	res = append(res, QueueMetric{
+ 		Name:            setting.QueueTypeMediaMeta,
+@@ -68,6 +69,14 @@ func GetQueueMetrics(c *gin.Context) ([]QueueMetric, error) {
+ 		SubmittedTasks:  thumb.SubmittedTasks(),
+ 		SuspendingTasks: thumb.SuspendingTasks(),
+ 	})
++	res = append(res, QueueMetric{
++		Name:            setting.QueueTypeSHA256,
++		BusyWorkers:     sha256Queue.BusyWorkers(),
++		SuccessTasks:    sha256Queue.SuccessTasks(),
++		FailureTasks:    sha256Queue.FailureTasks(),
++		SubmittedTasks:  sha256Queue.SubmittedTasks(),
++		SuspendingTasks: sha256Queue.SuspendingTasks(),
++	})
+ 
+ 	return res, nil
+ }
+diff --git a/service/explorer/response.go b/service/explorer/response.go
+index 8a64910..008cd2f 100644
+--- a/service/explorer/response.go
++++ b/service/explorer/response.go
+@@ -319,6 +319,8 @@ type Entity struct {
+ 	StoragePolicy *StoragePolicy   `json:"storage_policy,omitempty"`
+ 	CreatedBy     *user.User       `json:"created_by,omitempty"`
+ 	EncryptedWith types.Cipher     `json:"encrypted_with,omitempty"`
++	SHA256        string           `json:"sha256,omitempty"`
++	SHA1          string           `json:"sha1,omitempty"`
+ }
+ 
+ type Share struct {
+@@ -502,6 +504,12 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
+ 		encryptedWith = e.Props().EncryptMetadata.Algorithm
+ 	}
+ 
++	var sha256Hash, sha1Hash string
++	if !e.Encrypted() && e.Props() != nil {
++		sha256Hash = e.Props().SHA256
++		sha1Hash = e.Props().SHA1
++	}
++
+ 	return Entity{
+ 		ID:            hashid.EncodeEntityID(hasher, e.ID()),
+ 		Type:          e.Type(),
+@@ -510,6 +518,8 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
+ 		Size:          e.Size(),
+ 		CreatedBy:     u,
+ 		EncryptedWith: encryptedWith,
++		SHA256:        sha256Hash,
++		SHA1:          sha1Hash,
+ 	}
+ }
+ 
+-- 
+2.51.2.windows.1
+

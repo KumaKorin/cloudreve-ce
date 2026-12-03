@@ -1,0 +1,1019 @@
+From 1e899a6ec4c4e0f572d585b88c19962b75088001 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Thu, 3 Dec 2026 15:57:33 +0800
+Subject: [PATCH] feat(hash): add SHA-256/SHA-1 queue card, policy backfill,
+ duplicate blobs page, and sidebar hashes
+
+- Add QueueType.SHA256 for the dedicated SHA-256 extraction queue card in Admin Settings.
+- Add save_sha256 switch and existing-blob SHA-256 backfill button with live progress and cancel support in Storage Policy settings.
+- Add dedicated Admin 'Duplicate Blobs' (/admin/duplicates) page with reclaimable space summary, policy filter, expandable groups, and entity detail inspection.
+- Display primary entity SHA-256 and SHA-1 hashes with one-click copy in the file sidebar.
+- Update zh-CN and en-US dashboard locales.
+---
+ public/locales/en-US/dashboard.json           |  31 ++
+ public/locales/zh-CN/dashboard.json           |  31 ++
+ src/api/api.ts                                |  49 +++
+ src/api/dashboard.ts                          |  70 ++++
+ src/api/explorer.ts                           |   2 +
+ src/component/Admin/AdminBundle.tsx           |   2 +
+ .../Admin/Entity/DuplicateEntitySetting.tsx   | 380 ++++++++++++++++++
+ src/component/Admin/Settings/Queue/Queue.tsx  |   2 +-
+ .../FormSections/StorageAndUploadSection.tsx  | 119 +++++-
+ .../FileManager/Sidebar/BasicInfo.tsx         |  53 ++-
+ src/component/Frame/NavBar/PageNavigation.tsx |   5 +
+ src/router/index.tsx                          |   7 +
+ 12 files changed, 747 insertions(+), 4 deletions(-)
+ create mode 100644 src/component/Admin/Entity/DuplicateEntitySetting.tsx
+
+diff --git a/public/locales/en-US/dashboard.json b/public/locales/en-US/dashboard.json
+index eab79de..bee9430 100644
+--- a/public/locales/en-US/dashboard.json
++++ b/public/locales/en-US/dashboard.json
+@@ -29,6 +29,7 @@
+     "users": "Users",
+     "files": "Files",
+     "entities": "File Blobs",
++    "duplicates": "Duplicate Blobs",
+     "shares": "Shares",
+     "tasks": "Background Tasks",
+     "remoteDownload": "Remote Download",
+@@ -139,6 +140,8 @@
+     "queueName_thumbDes": "Used to generate thumbnails for files.",
+     "queueName_remote_download": "Remote Download",
+     "queueName_remote_downloadDes": "Used to process remote download tasks.",
++    "queueName_sha256": "SHA-256 Extraction",
++    "queueName_sha256Des": "Used to stream-compute SHA-256 and SHA-1 hashes for non-encrypted file blobs.",
+     "failed": "Failed ({{count}})",
+     "success": "Success ({{count}})",
+     "suspending": "Suspended ({{count}})",
+@@ -955,6 +958,16 @@
+     "sourceWebEdit": "Web online editing",
+     "uploadRelay": "Upload relay",
+     "uploadRelayDes": "If enabled, users' upload requests will be relayed to the storage node via Cloudreve, due to the inability to perform chunked uploads, please adjust the maximum upload size limit of the web server accordingly.",
++    "saveSHA256": "Enable SHA-256 / SHA-1 Streaming Extraction",
++    "saveSHA256Des": "When enabled, non-encrypted uploads are stream-hashed in the background SHA-256 queue (zero disk usage, no DB task rows) for sidebar display and duplicate blob monitoring.",
++    "backfillSHA256": "Backfill SHA-256 for Existing Blobs",
++    "cancelBackfillSHA256": "Stop Backfill",
++    "backfillSHA256Progress": "Status: {{status}} | Processed: {{processed}} | Skipped: {{skipped}} | Failed: {{failed}} | Total: {{total}}",
++    "backfillStatus_idle": "Idle",
++    "backfillStatus_running": "Running",
++    "backfillStatus_completed": "Completed",
++    "backfillStatus_cancelled": "Cancelled",
++    "backfillStatus_error": "Error",
+     "customProxy": "Custom proxy",
+     "storageNode": "Storage provider",
+     "sourceWeb": "Web / Official app",
+@@ -1786,5 +1799,23 @@
+     "reportedUserID": "Reported user ID",
+     "shareID": "Shared ID",
+     "reason": "Reason"
++  },
++  "duplicates": {
++    "reclaimableSpace": "Reclaimable Space",
++    "totalGroups": "Duplicate Groups",
++    "redundantCount": "{{count}} redundant copies",
++    "hashedEntities": "Hashed Blobs",
++    "unhashedEntities": "Unhashed Blobs",
++    "encryptedSkipped": "{{count}} encrypted blobs skipped",
++    "storagePolicy": "Storage Policy",
++    "allPolicies": "All Storage Policies",
++    "singleSize": "Single Size",
++    "copies": "Copies",
++    "entityId": "Blob ID",
++    "sourcePath": "Physical Path",
++    "refCount": "References",
++    "linkedFiles": "Linked Files",
++    "createdAt": "Created At",
++    "empty": "No duplicate blobs detected yet. Enable SHA-256 extraction or run a backfill in Storage Policy settings."
+   }
+ }
+diff --git a/public/locales/zh-CN/dashboard.json b/public/locales/zh-CN/dashboard.json
+index e7946a8..27dfbfd 100644
+--- a/public/locales/zh-CN/dashboard.json
++++ b/public/locales/zh-CN/dashboard.json
+@@ -29,6 +29,7 @@
+     "users": "用户",
+     "files": "文件",
+     "entities": "文件 Blob",
++    "duplicates": "重复文件",
+     "shares": "分享",
+     "tasks": "后台任务",
+     "remoteDownload": "离线下载",
+@@ -139,6 +140,8 @@
+     "queueName_thumbDes": "用于为文件生成缩略图。",
+     "queueName_remote_download": "离线下载",
+     "queueName_remote_downloadDes": "用于处理离线下载任务。",
++    "queueName_sha256": "SHA256 提取",
++    "queueName_sha256Des": "用于流式计算非加密文件 Blob 的 SHA-256 与 SHA-1 哈希。",
+     "failed": "失败 ({{count}})",
+     "success": "成功 ({{count}})",
+     "suspending": "挂起 ({{count}})",
+@@ -955,6 +958,16 @@
+     "sourceWebEdit": "Web 在线编辑",
+     "uploadRelay": "中转上传",
+     "uploadRelayDes": "开启后，用户的上传请求会通过 Cloudreve 中转到存储端，因为无法进行分片上传，请注意调整 Web 服务器端最大上传大小限制。",
++    "saveSHA256": "启用 SHA-256 / SHA-1 流式计算",
++    "saveSHA256Des": "开启后，非加密文件上传完成将在后台 SHA256 提取队列中流式计算 SHA-256 与 SHA-1 哈希（不占磁盘、不写入后台任务表），供文件侧边栏展示与重复文件监测使用。",
++    "backfillSHA256": "为存量文件补齐 SHA-256",
++    "cancelBackfillSHA256": "停止补齐",
++    "backfillSHA256Progress": "状态：{{status}} | 已计算：{{processed}} | 已跳过：{{skipped}} | 失败：{{failed}} | 总计：{{total}}",
++    "backfillStatus_idle": "空闲",
++    "backfillStatus_running": "进行中",
++    "backfillStatus_completed": "已完成",
++    "backfillStatus_cancelled": "已取消",
++    "backfillStatus_error": "出错",
+     "customProxy": "自定义代理",
+     "storageNode": "存储提供商",
+     "sourceWeb": "Web / 官方客户端",
+@@ -1786,5 +1799,23 @@
+     "reportedUserID": "举报对象用户 ID",
+     "shareID": "分享 ID",
+     "reason": "原因"
++  },
++  "duplicates": {
++    "reclaimableSpace": "可释放空间",
++    "totalGroups": "重复组数",
++    "redundantCount": "共 {{count}} 个冗余副本",
++    "hashedEntities": "已计算哈希 Blob",
++    "unhashedEntities": "未计算哈希 Blob",
++    "encryptedSkipped": "已跳过 {{count}} 个加密 Blob",
++    "storagePolicy": "存储策略",
++    "allPolicies": "全部存储策略",
++    "singleSize": "单份大小",
++    "copies": "副本数",
++    "entityId": "Blob ID",
++    "sourcePath": "物理路径",
++    "refCount": "引用数",
++    "linkedFiles": "关联文件",
++    "createdAt": "创建时间",
++    "empty": "暂无检测到的重复文件 Blob。请在存储策略中开启 SHA-256 计算或执行存量补齐。"
+   }
+ }
+diff --git a/src/api/api.ts b/src/api/api.ts
+index b6f33cd..41ad88e 100644
+--- a/src/api/api.ts
++++ b/src/api/api.ts
+@@ -18,6 +18,8 @@ import {
+   GetSettingService,
+   GroupEnt,
+   HomepageSummary,
++  ListDuplicateEntitiesResponse,
++  ListDuplicateEntitiesService,
+   ListEntityResponse,
+   ListFileResponse,
+   ListNodeResponse,
+@@ -28,6 +30,7 @@ import {
+   Node,
+   OauthCredentialStatus,
+   QueueMetric,
++  SHA256BackfillStatus,
+   SetSettingService,
+   Share as ShareEnt,
+   Task,
+@@ -2300,3 +2303,49 @@ export function getStoragePolicyOptions(): ThunkResponse<StoragePolicy[]> {
+   };
+ }
+ 
++export function getPolicySHA256BackfillStatus(policyId: number): ThunkResponse<SHA256BackfillStatus> {
++  return async (dispatch, _getState) => {
++    return await dispatch(
++      send(
++        `/admin/policy/sha256/backfill/${policyId}`,
++        { method: "GET" },
++        {
++          ...defaultOpts,
++        },
++      ),
++    );
++  };
++}
++
++export function triggerPolicySHA256Backfill(
++  policyId: number,
++  action: "start" | "cancel",
++): ThunkResponse<SHA256BackfillStatus> {
++  return async (dispatch, _getState) => {
++    return await dispatch(
++      send(
++        `/admin/policy/sha256/backfill/${policyId}`,
++        { method: "POST", data: { action } },
++        {
++          ...defaultOpts,
++        },
++      ),
++    );
++  };
++}
++
++export function getAdminDuplicateEntities(
++  req: ListDuplicateEntitiesService,
++): ThunkResponse<ListDuplicateEntitiesResponse> {
++  return async (dispatch, _getState) => {
++    return await dispatch(
++      send(
++        `/admin/entity/duplicates`,
++        { method: "POST", data: req },
++        {
++          ...defaultOpts,
++        },
++      ),
++    );
++  };
++}
+diff --git a/src/api/dashboard.ts b/src/api/dashboard.ts
+index 35892bd..60afc43 100644
+--- a/src/api/dashboard.ts
++++ b/src/api/dashboard.ts
+@@ -106,6 +106,7 @@ export enum QueueType {
+   RECYCLE = "recycle",
+   THUMB = "thumb",
+   REMOTE_DOWNLOAD = "remote_download",
++  SHA256 = "sha256",
+ }
+ 
+ export interface QueueMetric {
+@@ -243,6 +244,7 @@ export interface PolicySetting {
+   use_cname?: boolean;
+   source_auth?: boolean;
+   qiniu_upload_cdn?: boolean;
++  save_sha256?: boolean;
+   chunk_concurrency?: number;
+   encryption?: boolean;
+ }
+@@ -427,6 +429,74 @@ export interface Entity extends CommonMixin {
+ 
+ export interface EntityProps {
+   encrypt_metadata?: EncryptMetadata;
++  sha256?: string;
++  sha1?: string;
++}
++
++export interface SHA256BackfillStatus {
++  policy_id: number;
++  status: "idle" | "running" | "completed" | "cancelled" | "error";
++  total: number;
++  processed: number;
++  skipped: number;
++  failed: number;
++  last_error?: string;
++  started_at?: string;
++  finished_at?: string;
++}
++
++export interface ListDuplicateEntitiesService {
++  policy_id?: number;
++  page?: number;
++  page_size?: number;
++}
++
++export interface DuplicateEntityFile {
++  id: number;
++  name: string;
++  owner_id: number;
++  owner_email?: string;
++}
++
++export interface DuplicateEntityItem {
++  id: number;
++  source: string;
++  size: number;
++  reference_count: number;
++  storage_policy_id: number;
++  policy_name?: string;
++  created_at: string;
++  files: DuplicateEntityFile[];
++}
++
++export interface DuplicateEntityGroup {
++  sha256: string;
++  sha1?: string;
++  size: number;
++  storage_policy_id: number;
++  policy_name?: string;
++  count: number;
++  reclaimable_size: number;
++  entities: DuplicateEntityItem[];
++}
++
++export interface DuplicateEntitiesSummary {
++  total_groups: number;
++  total_redundant_entities: number;
++  reclaimable_size: number;
++  hashed_entities: number;
++  unhashed_entities: number;
++  encrypted_entities: number;
++}
++
++export interface ListDuplicateEntitiesResponse {
++  summary: DuplicateEntitiesSummary;
++  groups: DuplicateEntityGroup[];
++  pagination: {
++    total_items: number;
++    page: number;
++    page_size: number;
++  };
+ }
+ 
+ export interface EncryptMetadata {
+diff --git a/src/api/explorer.ts b/src/api/explorer.ts
+index 62cc35c..c40c713 100644
+--- a/src/api/explorer.ts
++++ b/src/api/explorer.ts
+@@ -72,6 +72,8 @@ export interface Entity {
+   size: number;
+   created_by?: User;
+   encrypted_with?: EncryptionCipher;
++  sha256?: string;
++  sha1?: string;
+ }
+ 
+ export interface Share {
+diff --git a/src/component/Admin/AdminBundle.tsx b/src/component/Admin/AdminBundle.tsx
+index 1495197..c82fb79 100644
+--- a/src/component/Admin/AdminBundle.tsx
++++ b/src/component/Admin/AdminBundle.tsx
+@@ -1,3 +1,4 @@
++import DuplicateEntitySetting from "./Entity/DuplicateEntitySetting";
+ import EntitySetting from "./Entity/EntitySetting";
+ import FileSetting from "./File/FileSetting";
+ import FileSystem from "./FileSystem/Filesystem";
+@@ -17,6 +18,7 @@ import TaskList from "./Task/TaskList";
+ import UserSetting from "./User/UserSetting";
+ 
+ export {
++  DuplicateEntitySetting,
+   EditGroup,
+   EditNode,
+   EditOAuthClient,
+diff --git a/src/component/Admin/Entity/DuplicateEntitySetting.tsx b/src/component/Admin/Entity/DuplicateEntitySetting.tsx
+new file mode 100644
+index 0000000..fe841b4
+--- /dev/null
++++ b/src/component/Admin/Entity/DuplicateEntitySetting.tsx
+@@ -0,0 +1,380 @@
++import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
++import KeyboardArrowUpIcon from "@mui/icons-material/KeyboardArrowUp";
++import {
++  Box,
++  Chip,
++  Collapse,
++  Container,
++  FormControl,
++  Grid,
++  IconButton,
++  InputLabel,
++  Link,
++  MenuItem,
++  Paper,
++  Select,
++  Skeleton,
++  Stack,
++  Table,
++  TableBody,
++  TableCell,
++  TableContainer,
++  TableHead,
++  TableRow,
++  Tooltip,
++  Typography,
++} from "@mui/material";
++import { useCallback, useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { getAdminDuplicateEntities, getStoragePolicyList } from "../../../api/api";
++import {
++  DuplicateEntitiesSummary,
++  DuplicateEntityGroup,
++  StoragePolicy,
++} from "../../../api/dashboard";
++import { useAppDispatch } from "../../../redux/hooks";
++import { copyToClipboard, sizeToString } from "../../../util";
++import { NoWrapTableCell, SecondaryButton, StyledTableContainerPaper } from "../../Common/StyledComponents";
++import TimeBadge from "../../Common/TimeBadge";
++import ArrowSync from "../../Icons/ArrowSync";
++import PageContainer from "../../Pages/PageContainer";
++import PageHeader from "../../Pages/PageHeader";
++import TablePagination from "../Common/TablePagination";
++import EntityDialog from "./EntityDialog/EntityDialog";
++
++const SummaryCard = ({
++  label,
++  value,
++  sub,
++  loading,
++}: {
++  label: string;
++  value: string | number;
++  sub?: string;
++  loading?: boolean;
++}) => (
++  <Paper variant="outlined" sx={{ p: 2, borderRadius: 2 }}>
++    <Typography variant="caption" color="text.secondary">
++      {label}
++    </Typography>
++    <Typography variant="h6" sx={{ mt: 0.5, fontWeight: 600 }}>
++      {loading ? <Skeleton width={80} /> : value}
++    </Typography>
++    {sub && (
++      <Typography variant="caption" color="text.secondary">
++        {sub}
++      </Typography>
++    )}
++  </Paper>
++);
++
++const DuplicateGroupRow = ({
++  group,
++  onOpenEntity,
++}: {
++  group: DuplicateEntityGroup;
++  onOpenEntity: (id: number) => void;
++}) => {
++  const { t } = useTranslation("dashboard");
++  const [open, setOpen] = useState(false);
++
++  return (
++    <>
++      <TableRow hover sx={{ "& > *": { borderBottom: open ? "unset" : undefined } }}>
++        <TableCell width={40} sx={{ pr: 0 }}>
++          <IconButton size="small" onClick={() => setOpen((v) => !v)}>
++            {open ? <KeyboardArrowUpIcon fontSize="small" /> : <KeyboardArrowDownIcon fontSize="small" />}
++          </IconButton>
++        </TableCell>
++        <NoWrapTableCell>
++          <Tooltip title={group.sha256}>
++            <Link
++              href="#"
++              underline="hover"
++              onClick={(e) => {
++                e.preventDefault();
++                copyToClipboard(group.sha256);
++              }}
++              sx={{ fontFamily: "monospace", fontSize: "0.8rem" }}
++            >
++              {`${group.sha256.slice(0, 14)}...${group.sha256.slice(-10)}`}
++            </Link>
++          </Tooltip>
++        </NoWrapTableCell>
++        <NoWrapTableCell>{group.policy_name || `#${group.storage_policy_id}`}</NoWrapTableCell>
++        <NoWrapTableCell>{sizeToString(group.size)}</NoWrapTableCell>
++        <NoWrapTableCell>
++          <Chip size="small" label={`${group.count}x`} color={group.count >= 3 ? "warning" : "default"} />
++        </NoWrapTableCell>
++        <NoWrapTableCell>
++          <Typography variant="body2" color="warning.main" fontWeight={600}>
++            {sizeToString(group.reclaimable_size)}
++          </Typography>
++        </NoWrapTableCell>
++      </TableRow>
++      <TableRow>
++        <TableCell colSpan={6} sx={{ py: 0, bgcolor: "action.hover" }}>
++          <Collapse in={open} timeout="auto" unmountOnExit>
++            <Box sx={{ py: 1.5, px: 2 }}>
++              {group.sha1 && (
++                <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1, fontFamily: "monospace" }}>
++                  SHA-1:{" "}
++                  <Link
++                    href="#"
++                    underline="hover"
++                    onClick={(e) => {
++                      e.preventDefault();
++                      copyToClipboard(group.sha1!);
++                    }}
++                  >
++                    {group.sha1}
++                  </Link>
++                </Typography>
++              )}
++              <Table size="small">
++                <TableHead>
++                  <TableRow>
++                    <NoWrapTableCell>{t("duplicates.entityId")}</NoWrapTableCell>
++                    <NoWrapTableCell>{t("duplicates.sourcePath")}</NoWrapTableCell>
++                    <NoWrapTableCell>{t("duplicates.refCount")}</NoWrapTableCell>
++                    <NoWrapTableCell>{t("duplicates.linkedFiles")}</NoWrapTableCell>
++                    <NoWrapTableCell>{t("duplicates.createdAt")}</NoWrapTableCell>
++                  </TableRow>
++                </TableHead>
++                <TableBody>
++                  {group.entities.map((ent) => (
++                    <TableRow key={ent.id}>
++                      <NoWrapTableCell>
++                        <Link
++                          href="#"
++                          underline="hover"
++                          onClick={(e) => {
++                            e.preventDefault();
++                            onOpenEntity(ent.id);
++                          }}
++                        >
++                          #{ent.id}
++                        </Link>
++                      </NoWrapTableCell>
++                      <TableCell sx={{ fontFamily: "monospace", fontSize: "0.75rem", wordBreak: "break-all" }}>
++                        {ent.source}
++                      </TableCell>
++                      <NoWrapTableCell>{ent.reference_count}</NoWrapTableCell>
++                      <TableCell>
++                        <Stack direction="row" spacing={0.5} flexWrap="wrap" useFlexGap>
++                          {ent.files.length === 0 ? (
++                            <Typography variant="caption" color="text.secondary">
++                              -
++                            </Typography>
++                          ) : (
++                            ent.files.map((f) => (
++                              <Chip
++                                key={f.id}
++                                size="small"
++                                variant="outlined"
++                                label={f.owner_email ? `${f.name} (${f.owner_email})` : f.name}
++                              />
++                            ))
++                          )}
++                        </Stack>
++                      </TableCell>
++                      <NoWrapTableCell>
++                        <TimeBadge variant="caption" datetime={ent.created_at} />
++                      </NoWrapTableCell>
++                    </TableRow>
++                  ))}
++                </TableBody>
++              </Table>
++            </Box>
++          </Collapse>
++        </TableCell>
++      </TableRow>
++    </>
++  );
++};
++
++const DuplicateEntitySetting = () => {
++  const { t } = useTranslation("dashboard");
++  const dispatch = useAppDispatch();
++
++  const [loading, setLoading] = useState(true);
++  const [policies, setPolicies] = useState<StoragePolicy[]>([]);
++  const [policyId, setPolicyId] = useState<number>(0);
++  const [page, setPage] = useState<number>(1);
++  const [pageSize, setPageSize] = useState<number>(20);
++  const [summary, setSummary] = useState<DuplicateEntitiesSummary | null>(null);
++  const [groups, setGroups] = useState<DuplicateEntityGroup[]>([]);
++  const [totalGroups, setTotalGroups] = useState<number>(0);
++  const [entityDialogId, setEntityDialogId] = useState<number>(0);
++  const [entityDialogOpen, setEntityDialogOpen] = useState<boolean>(false);
++
++  useEffect(() => {
++    dispatch(getStoragePolicyList({ page: 1, page_size: 100, order_by: "id", order_direction: "asc" }))
++      .then((res) => setPolicies(res.policies ?? []))
++      .catch(() => {});
++  }, [dispatch]);
++
++  const fetchDuplicates = useCallback(() => {
++    setLoading(true);
++    dispatch(
++      getAdminDuplicateEntities({
++        policy_id: policyId > 0 ? policyId : undefined,
++        page: page - 1,
++        page_size: pageSize,
++      }),
++    )
++      .then((res) => {
++        setSummary(res.summary);
++        setGroups(res.groups ?? []);
++        setTotalGroups(res.pagination?.total_items ?? 0);
++      })
++      .finally(() => setLoading(false));
++  }, [dispatch, policyId, page, pageSize]);
++
++  useEffect(() => {
++    fetchDuplicates();
++  }, [fetchDuplicates]);
++
++  return (
++    <PageContainer>
++      <Container maxWidth="xl">
++        <PageHeader title={t("nav.duplicates")} />
++        <Grid container spacing={2} sx={{ mb: 2 }}>
++          <Grid item xs={6} md={3}>
++            <SummaryCard
++              label={t("duplicates.reclaimableSpace")}
++              value={sizeToString(summary?.reclaimable_size ?? 0)}
++              loading={loading && !summary}
++            />
++          </Grid>
++          <Grid item xs={6} md={3}>
++            <SummaryCard
++              label={t("duplicates.totalGroups")}
++              value={summary?.total_groups ?? 0}
++              sub={t("duplicates.redundantCount", { count: summary?.total_redundant_entities ?? 0 })}
++              loading={loading && !summary}
++            />
++          </Grid>
++          <Grid item xs={6} md={3}>
++            <SummaryCard
++              label={t("duplicates.hashedEntities")}
++              value={summary?.hashed_entities ?? 0}
++              loading={loading && !summary}
++            />
++          </Grid>
++          <Grid item xs={6} md={3}>
++            <SummaryCard
++              label={t("duplicates.unhashedEntities")}
++              value={summary?.unhashed_entities ?? 0}
++              sub={
++                summary?.encrypted_entities
++                  ? t("duplicates.encryptedSkipped", { count: summary.encrypted_entities })
++                  : undefined
++              }
++              loading={loading && !summary}
++            />
++          </Grid>
++        </Grid>
++
++        <Stack direction="row" spacing={1.5} alignItems="center" sx={{ mb: 2 }}>
++          <FormControl size="small" sx={{ minWidth: 200 }}>
++            <InputLabel>{t("duplicates.storagePolicy")}</InputLabel>
++            <Select
++              label={t("duplicates.storagePolicy")}
++              value={policyId}
++              onChange={(e) => {
++                setPolicyId(Number(e.target.value));
++                setPage(1);
++              }}
++            >
++              <MenuItem value={0}>{t("duplicates.allPolicies")}</MenuItem>
++              {policies.map((p) => (
++                <MenuItem key={p.id} value={p.id}>
++                  {p.name}
++                </MenuItem>
++              ))}
++            </Select>
++          </FormControl>
++          <SecondaryButton
++            onClick={fetchDuplicates}
++            disabled={loading}
++            variant="contained"
++            startIcon={<ArrowSync />}
++          >
++            {t("node.refresh")}
++          </SecondaryButton>
++        </Stack>
++
++        <TableContainer component={StyledTableContainerPaper}>
++          <Table size="small">
++            <TableHead>
++              <TableRow>
++                <TableCell width={40} />
++                <NoWrapTableCell>SHA-256</NoWrapTableCell>
++                <NoWrapTableCell>{t("duplicates.storagePolicy")}</NoWrapTableCell>
++                <NoWrapTableCell>{t("duplicates.singleSize")}</NoWrapTableCell>
++                <NoWrapTableCell>{t("duplicates.copies")}</NoWrapTableCell>
++                <NoWrapTableCell>{t("duplicates.reclaimableSpace")}</NoWrapTableCell>
++              </TableRow>
++            </TableHead>
++            <TableBody>
++              {!loading && groups.length === 0 && (
++                <TableRow>
++                  <TableCell colSpan={6} align="center" sx={{ py: 4 }}>
++                    <Typography variant="body2" color="text.secondary">
++                      {t("duplicates.empty")}
++                    </Typography>
++                  </TableCell>
++                </TableRow>
++              )}
++              {loading &&
++                Array.from(Array(5)).map((_, idx) => (
++                  <TableRow key={`sk-${idx}`}>
++                    <TableCell colSpan={6}>
++                      <Skeleton variant="text" height={28} />
++                    </TableCell>
++                  </TableRow>
++                ))}
++              {!loading &&
++                groups.map((g) => (
++                  <DuplicateGroupRow
++                    key={`${g.storage_policy_id}-${g.sha256}`}
++                    group={g}
++                    onOpenEntity={(id) => {
++                      setEntityDialogId(id);
++                      setEntityDialogOpen(true);
++                    }}
++                  />
++                ))}
++            </TableBody>
++          </Table>
++        </TableContainer>
++
++        {totalGroups > 0 && (
++          <Box sx={{ mt: 1 }}>
++            <TablePagination
++              totalItems={totalGroups}
++              count={Math.max(1, Math.ceil(totalGroups / pageSize))}
++              page={page}
++              rowsPerPage={pageSize}
++              rowsPerPageOptions={[10, 20, 50, 100]}
++              onChange={(_e, newPage) => setPage(newPage)}
++              onRowsPerPageChange={(newSize) => {
++                setPageSize(newSize);
++                setPage(1);
++              }}
++            />
++          </Box>
++        )}
++
++        <EntityDialog
++          open={entityDialogOpen}
++          onClose={() => setEntityDialogOpen(false)}
++          entityID={entityDialogId}
++        />
++      </Container>
++    </PageContainer>
++  );
++};
++
++export default DuplicateEntitySetting;
+diff --git a/src/component/Admin/Settings/Queue/Queue.tsx b/src/component/Admin/Settings/Queue/Queue.tsx
+index 3495104..c492205 100644
+--- a/src/component/Admin/Settings/Queue/Queue.tsx
++++ b/src/component/Admin/Settings/Queue/Queue.tsx
+@@ -51,7 +51,7 @@ const Queue = () => {
+             />
+           ))}
+         {loading &&
+-          Array.from(Array(5)).map((_, index) => (
++          Array.from(Array(6)).map((_, index) => (
+             <QueueCard key={`loading-${index}`} settings={values} setSettings={setSettings} loading={true} />
+           ))}
+       </Grid>
+diff --git a/src/component/Admin/StoragePolicy/EditStoragePolicy/FormSections/StorageAndUploadSection.tsx b/src/component/Admin/StoragePolicy/EditStoragePolicy/FormSections/StorageAndUploadSection.tsx
+index 6706871..39965ca 100644
+--- a/src/component/Admin/StoragePolicy/EditStoragePolicy/FormSections/StorageAndUploadSection.tsx
++++ b/src/component/Admin/StoragePolicy/EditStoragePolicy/FormSections/StorageAndUploadSection.tsx
+@@ -1,19 +1,25 @@
+ import {
++  Box,
++  Button,
+   Collapse,
+   FormControl,
+   FormControlLabel,
+   InputAdornment,
++  LinearProgress,
+   Link,
+   MenuItem,
++  Stack,
+   Switch,
+   Typography,
+ } from "@mui/material";
+ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+ import { Trans, useTranslation } from "react-i18next";
+-import { StoragePolicy } from "../../../../../api/dashboard";
++import { getPolicySHA256BackfillStatus, triggerPolicySHA256Backfill } from "../../../../../api/api";
++import { SHA256BackfillStatus, StoragePolicy } from "../../../../../api/dashboard";
+ import { PolicyType } from "../../../../../api/explorer";
++import { useAppDispatch } from "../../../../../redux/hooks";
+ import SizeInput, { StyleOutlinedSelect } from "../../../../Common/SizeInput";
+-import { DenseFilledTextField } from "../../../../Common/StyledComponents";
++import { DenseFilledTextField, SecondaryButton } from "../../../../Common/StyledComponents";
+ import SettingForm from "../../../../Pages/Setting/SettingForm";
+ import MagicVarDialog from "../../../Common/MagicVarDialog";
+ import { NoMarginHelperText, SettingSection, SettingSectionContent } from "../../../Settings/Settings";
+@@ -24,9 +30,12 @@ import { fileMagicVars, pathMagicVars } from "./magicVars";
+ 
+ const StorageAndUploadSection = () => {
+   const { t } = useTranslation("dashboard");
++  const dispatch = useAppDispatch();
+   const { values, setPolicy, formRef } = useContext(StoragePolicySettingContext);
+   const [magicVarDialogOpen, setMagicVarDialogOpen] = useState(false);
+   const [dialogType, setDialogType] = useState<"path" | "file">("path");
++  const [backfillStatus, setBackfillStatus] = useState<SHA256BackfillStatus | null>(null);
++  const [backfillLoading, setBackfillLoading] = useState(false);
+ 
+   const fileNameInputRef = useRef<HTMLInputElement>(null);
+ 
+@@ -225,6 +234,56 @@ const StorageAndUploadSection = () => {
+     [setPolicy],
+   );
+ 
++  const onSaveSHA256Change = useCallback(
++    (e: React.ChangeEvent<HTMLInputElement>) => {
++      setPolicy((p: StoragePolicy) => ({
++        ...p,
++        settings: { ...p.settings, save_sha256: e.target.checked ? true : undefined },
++      }));
++    },
++    [setPolicy],
++  );
++
++  useEffect(() => {
++    if (!values.id) return;
++    let active = true;
++    dispatch(getPolicySHA256BackfillStatus(values.id))
++      .then((res) => {
++        if (active) setBackfillStatus(res);
++      })
++      .catch(() => {});
++    return () => {
++      active = false;
++    };
++  }, [values.id, dispatch]);
++
++  useEffect(() => {
++    if (!values.id || backfillStatus?.status !== "running") return;
++    const timer = window.setInterval(() => {
++      dispatch(getPolicySHA256BackfillStatus(values.id))
++        .then((res) => setBackfillStatus(res))
++        .catch(() => {});
++    }, 2000);
++    return () => window.clearInterval(timer);
++  }, [values.id, backfillStatus?.status, dispatch]);
++
++  const handleBackfillAction = useCallback(
++    (action: "start" | "cancel") => {
++      if (!values.id) return;
++      setBackfillLoading(true);
++      dispatch(triggerPolicySHA256Backfill(values.id, action))
++        .then((res) => setBackfillStatus(res))
++        .finally(() => setBackfillLoading(false));
++    },
++    [values.id, dispatch],
++  );
++
++  const backfillDoneCount = (backfillStatus?.processed ?? 0) + (backfillStatus?.skipped ?? 0) + (backfillStatus?.failed ?? 0);
++  const backfillPercent =
++    backfillStatus && backfillStatus.total > 0
++      ? Math.min(100, Math.round((backfillDoneCount / backfillStatus.total) * 100))
++      : 0;
++
+   return (
+     <SettingSection>
+       <Typography variant="h6" gutterBottom>
+@@ -425,6 +484,62 @@ const StorageAndUploadSection = () => {
+             </SettingForm>
+           </>
+         )}
++        <SettingForm lgWidth={5}>
++          <FormControl fullWidth>
++            <FormControlLabel
++              control={<Switch checked={values.settings?.save_sha256 ?? false} onChange={onSaveSHA256Change} />}
++              label={t("policy.saveSHA256")}
++            />
++            <NoMarginHelperText>{t("policy.saveSHA256Des")}</NoMarginHelperText>
++          </FormControl>
++          {values.id > 0 && (
++            <Box sx={{ mt: 1.5 }}>
++              <Stack direction="row" spacing={1} alignItems="center">
++                {backfillStatus?.status !== "running" ? (
++                  <SecondaryButton
++                    size="small"
++                    variant="contained"
++                    disabled={backfillLoading}
++                    onClick={() => handleBackfillAction("start")}
++                  >
++                    {t("policy.backfillSHA256")}
++                  </SecondaryButton>
++                ) : (
++                  <Button
++                    size="small"
++                    color="error"
++                    variant="outlined"
++                    disabled={backfillLoading}
++                    onClick={() => handleBackfillAction("cancel")}
++                  >
++                    {t("policy.cancelBackfillSHA256")}
++                  </Button>
++                )}
++              </Stack>
++              {backfillStatus && backfillStatus.status !== "idle" && (
++                <Box sx={{ mt: 1 }}>
++                  {backfillStatus.status === "running" && (
++                    <LinearProgress variant="determinate" value={backfillPercent} sx={{ mb: 0.5, borderRadius: 1 }} />
++                  )}
++                  <Typography variant="caption" color="text.secondary" display="block">
++                    {t("policy.backfillSHA256Progress", {
++                      status: t(`policy.backfillStatus_${backfillStatus.status}`),
++                      processed: backfillStatus.processed,
++                      skipped: backfillStatus.skipped,
++                      failed: backfillStatus.failed,
++                      total: backfillStatus.total,
++                    })}
++                  </Typography>
++                  {backfillStatus.last_error && (
++                    <Typography variant="caption" color="error" display="block">
++                      {backfillStatus.last_error}
++                    </Typography>
++                  )}
++                </Box>
++              )}
++            </Box>
++          )}
++        </SettingForm>
+       </SettingSectionContent>
+       <MagicVarDialog
+         open={magicVarDialogOpen}
+diff --git a/src/component/FileManager/Sidebar/BasicInfo.tsx b/src/component/FileManager/Sidebar/BasicInfo.tsx
+index 8f7e67f..d15c24f 100644
+--- a/src/component/FileManager/Sidebar/BasicInfo.tsx
++++ b/src/component/FileManager/Sidebar/BasicInfo.tsx
+@@ -13,7 +13,7 @@ import {
+ } from "../../../api/explorer.ts";
+ import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
+ import SessionManager from "../../../session/index.ts";
+-import { sizeToString } from "../../../util";
++import { copyToClipboard, sizeToString } from "../../../util";
+ import CrUri from "../../../util/uri.ts";
+ import TimeBadge from "../../Common/TimeBadge.tsx";
+ import ShieldDismiss from "../../Icons/ShieldDismiss.tsx";
+@@ -353,6 +353,57 @@ const BasicInfo = ({ target }: BasicInfoProps) => {
+           {showEncryptionStatus && encryptionStatus && (
+             <InfoRow title={t("application:fileManager.encryption")} content={encryptionStatus} />
+           )}
++          {(() => {
++            const entities = target.extended_info?.entities;
++            const primary =
++              entities?.find((e) => e.id === target.primary_entity) ??
++              entities?.find((e) => e.sha256 || e.sha1);
++            if (!primary || (!primary.sha256 && !primary.sha1)) return null;
++            return (
++              <>
++                {primary.sha256 && (
++                  <InfoRow
++                    title="SHA-256"
++                    content={
++                      <Tooltip title={`${primary.sha256} (${t("application:fileManager.copyToClipboard")})`}>
++                        <Link
++                          href="#"
++                          underline="hover"
++                          onClick={(e) => {
++                            e.preventDefault();
++                            copyToClipboard(primary.sha256!);
++                          }}
++                          sx={{ fontFamily: "monospace", fontSize: "0.75rem", wordBreak: "break-all" }}
++                        >
++                          {`${primary.sha256.slice(0, 12)}...${primary.sha256.slice(-8)}`}
++                        </Link>
++                      </Tooltip>
++                    }
++                  />
++                )}
++                {primary.sha1 && (
++                  <InfoRow
++                    title="SHA-1"
++                    content={
++                      <Tooltip title={`${primary.sha1} (${t("application:fileManager.copyToClipboard")})`}>
++                        <Link
++                          href="#"
++                          underline="hover"
++                          onClick={(e) => {
++                            e.preventDefault();
++                            copyToClipboard(primary.sha1!);
++                          }}
++                          sx={{ fontFamily: "monospace", fontSize: "0.75rem", wordBreak: "break-all" }}
++                        >
++                          {`${primary.sha1.slice(0, 12)}...${primary.sha1.slice(-8)}`}
++                        </Link>
++                      </Tooltip>
++                    }
++                  />
++                )}
++              </>
++            );
++          })()}
+           {ftsEnabled && (
+             <InfoRow
+               title={t("application:fileManager.ftsStatus")}
+diff --git a/src/component/Frame/NavBar/PageNavigation.tsx b/src/component/Frame/NavBar/PageNavigation.tsx
+index 00be5cc..458ec32 100644
+--- a/src/component/Frame/NavBar/PageNavigation.tsx
++++ b/src/component/Frame/NavBar/PageNavigation.tsx
+@@ -197,6 +197,11 @@ AdminNavigationItems = [
+     icon: [BoxMultipleFilled, BoxMultiple],
+     path: "/admin/blob",
+   },
++  {
++    label: "dashboard:nav.duplicates",
++    icon: [BoxMultipleFilled, BoxMultiple],
++    path: "/admin/duplicates",
++  },
+   {
+     label: "dashboard:nav.shares",
+     icon: [ShareAndroid, ShareOutlined],
+diff --git a/src/router/index.tsx b/src/router/index.tsx
+index 8552277..90fb541 100644
+--- a/src/router/index.tsx
++++ b/src/router/index.tsx
+@@ -190,6 +190,13 @@ export const router = createBrowserRouter([
+                   return { Component: EntitySetting };
+                 },
+               },
++              {
++                path: "duplicates",
++                async lazy() {
++                  let { DuplicateEntitySetting } = await import("../component/Admin/AdminBundle.tsx");
++                  return { Component: DuplicateEntitySetting };
++                },
++              },
+               {
+                 path: "task",
+                 async lazy() {
+-- 
+2.51.2.windows.1
+
