@@ -536,6 +536,8 @@ func (m *manager) onNewEntityUploaded(ctx context.Context, session *fs.UploadSes
 		m.mediaMetaForNewEntity(ctx, session, d)
 		// Submit full text index task for new entity
 		m.fullTextIndexForNewEntity(ctx, session, owner)
+		// Submit in-memory SHA-256 / SHA-1 extraction task for new entity
+		m.sha256ForNewEntity(ctx, session)
 	}
 }
 

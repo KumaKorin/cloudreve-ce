@@ -102,6 +102,8 @@ type (
 		SourceAuth bool `json:"source_auth,omitempty"`
 		// QiniuUploadCdn whether to use CDN for Qiniu upload.
 		QiniuUploadCdn bool `json:"qiniu_upload_cdn,omitempty"`
+		// SaveSHA256 whether to stream-compute and save SHA-256 / SHA-1 hashes for non-encrypted entities.
+		SaveSHA256 bool `json:"save_sha256,omitempty"`
 		// ChunkConcurrency the number of chunks to upload concurrently.
 		ChunkConcurrency int `json:"chunk_concurrency,omitempty"`
 		// Whether to enable file encryption.
@@ -180,6 +182,8 @@ type (
 	EntityProps struct {
 		UnlinkOnly      bool             `json:"unlink_only,omitempty"`
 		EncryptMetadata *EncryptMetadata `json:"encrypt_metadata,omitempty"`
+		SHA256          string           `json:"sha256,omitempty"`
+		SHA1            string           `json:"sha1,omitempty"`
 	}
 
 	Cipher string

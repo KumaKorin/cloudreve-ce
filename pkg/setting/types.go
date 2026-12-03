@@ -103,6 +103,7 @@ var (
 	QueueTypeEntityRecycle  = QueueType("recycle")
 	QueueTypeSlave          = QueueType("slave")
 	QueueTypeRemoteDownload = QueueType("remote_download")
+	QueueTypeSHA256         = QueueType("sha256")
 )
 
 type CronType string

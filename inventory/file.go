@@ -236,6 +236,14 @@ type FileClient interface {
 	UpdateModifiedAt(ctx context.Context, file *ent.File, modifiedAt time.Time) error
 	// DeleteAllMetadataByName deletes all metadata by a given name
 	DeleteAllMetadataByName(ctx context.Context, name string) error
+	// UpdateEntityProps atomically reads an entity's Props, applies updateFn, and saves it back.
+	UpdateEntityProps(ctx context.Context, entityID int, updateFn func(*types.EntityProps)) error
+	// ListVersionEntitiesByPolicyCursor lists version entities for a storage policy with ID > afterID.
+	ListVersionEntitiesByPolicyCursor(ctx context.Context, policyID int, afterID int, limit int) ([]*ent.Entity, error)
+	// CountVersionEntitiesByPolicy counts version entities for a storage policy.
+	CountVersionEntitiesByPolicy(ctx context.Context, policyID int) (int, error)
+	// ListVersionEntitiesForHashSummary lists version entities (optionally filtered by policyID) for duplicate detection.
+	ListVersionEntitiesForHashSummary(ctx context.Context, policyID int) ([]*ent.Entity, error)
 }
 
 func NewFileClient(client *ent.Client, dbType conf.DBType, hasher hashid.Encoder) FileClient {
@@ -1257,4 +1265,46 @@ func (f *fileClient) ListEntities(ctx context.Context, args *ListEntityParameter
 			PageSize:   args.PageSize,
 		},
 	}, nil
+}
+
+func (f *fileClient) UpdateEntityProps(ctx context.Context, entityID int, updateFn func(*types.EntityProps)) error {
+	e, err := f.client.Entity.Get(ctx, entityID)
+	if err != nil {
+		return err
+	}
+	props := &types.EntityProps{}
+	if e.Props != nil {
+		*props = *e.Props
+	}
+	updateFn(props)
+	return f.client.Entity.UpdateOneID(entityID).SetProps(props).Exec(ctx)
+}
+
+func (f *fileClient) ListVersionEntitiesByPolicyCursor(ctx context.Context, policyID int, afterID int, limit int) ([]*ent.Entity, error) {
+	return f.client.Entity.Query().
+		Where(
+			entity.Type(int(types.EntityTypeVersion)),
+			entity.StoragePolicyEntities(policyID),
+			entity.IDGT(afterID),
+		).
+		Order(ent.Asc(entity.FieldID)).
+		Limit(limit).
+		All(ctx)
+}
+
+func (f *fileClient) CountVersionEntitiesByPolicy(ctx context.Context, policyID int) (int, error) {
+	return f.client.Entity.Query().
+		Where(
+			entity.Type(int(types.EntityTypeVersion)),
+			entity.StoragePolicyEntities(policyID),
+		).
+		Count(ctx)
+}
+
+func (f *fileClient) ListVersionEntitiesForHashSummary(ctx context.Context, policyID int) ([]*ent.Entity, error) {
+	q := f.client.Entity.Query().Where(entity.Type(int(types.EntityTypeVersion)))
+	if policyID > 0 {
+		q = q.Where(entity.StoragePolicyEntities(policyID))
+	}
+	return q.Order(ent.Asc(entity.FieldID)).All(ctx)
 }

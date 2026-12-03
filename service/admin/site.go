@@ -200,6 +200,23 @@ func (s *GetSettingService) GetSetting(c *gin.Context) (map[string]string, error
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get settings", err)
 	}
 
+	// Fill default values for queue_sha256_* if not yet persisted in DB.
+	sha256Defaults := map[string]string{
+		"queue_sha256_worker_num":           "2",
+		"queue_sha256_max_execution":        "3600",
+		"queue_sha256_backoff_factor":       "2",
+		"queue_sha256_backoff_max_duration": "300",
+		"queue_sha256_max_retry":            "2",
+		"queue_sha256_retry_delay":          "5",
+	}
+	for _, k := range s.Keys {
+		if defVal, ok := sha256Defaults[k]; ok {
+			if _, exists := res[k]; !exists {
+				res[k] = defVal
+			}
+		}
+	}
+
 	return res, nil
 }
 
@@ -244,6 +261,12 @@ var (
 		"queue_thumb_backoff_max_duration":           thumbQueuePostProcessor,
 		"queue_thumb_max_retry":                      thumbQueuePostProcessor,
 		"queue_thumb_retry_delay":                    thumbQueuePostProcessor,
+		"queue_sha256_worker_num":                    sha256QueuePostProcessor,
+		"queue_sha256_max_execution":                 sha256QueuePostProcessor,
+		"queue_sha256_backoff_factor":                sha256QueuePostProcessor,
+		"queue_sha256_backoff_max_duration":          sha256QueuePostProcessor,
+		"queue_sha256_max_retry":                     sha256QueuePostProcessor,
+		"queue_sha256_retry_delay":                   sha256QueuePostProcessor,
 		"queue_recycle_worker_num":                   entityRecycleQueuePostProcessor,
 		"queue_recycle_max_execution":                entityRecycleQueuePostProcessor,
 		"queue_recycle_backoff_factor":               entityRecycleQueuePostProcessor,
@@ -410,6 +433,12 @@ func entityRecycleQueuePostProcessor(ctx context.Context, settings map[string]st
 func thumbQueuePostProcessor(ctx context.Context, settings map[string]string) error {
 	dep := dependency.FromContext(ctx)
 	dep.ThumbQueue(context.WithValue(ctx, dependency.ReloadCtx{}, true)).Start()
+	return nil
+}
+
+func sha256QueuePostProcessor(ctx context.Context, settings map[string]string) error {
+	dep := dependency.FromContext(ctx)
+	dep.SHA256Queue(context.WithValue(ctx, dependency.ReloadCtx{}, true)).Start()
 	return nil
 }
 

@@ -319,6 +319,8 @@ type Entity struct {
 	StoragePolicy *StoragePolicy   `json:"storage_policy,omitempty"`
 	CreatedBy     *user.User       `json:"created_by,omitempty"`
 	EncryptedWith types.Cipher     `json:"encrypted_with,omitempty"`
+	SHA256        string           `json:"sha256,omitempty"`
+	SHA1          string           `json:"sha1,omitempty"`
 }
 
 type Share struct {
@@ -502,6 +504,12 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
 		encryptedWith = e.Props().EncryptMetadata.Algorithm
 	}
 
+	var sha256Hash, sha1Hash string
+	if !e.Encrypted() && e.Props() != nil {
+		sha256Hash = e.Props().SHA256
+		sha1Hash = e.Props().SHA1
+	}
+
 	return Entity{
 		ID:            hashid.EncodeEntityID(hasher, e.ID()),
 		Type:          e.Type(),
@@ -510,6 +518,8 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
 		Size:          e.Size(),
 		CreatedBy:     u,
 		EncryptedWith: encryptedWith,
+		SHA256:        sha256Hash,
+		SHA1:          sha1Hash,
 	}
 }
 

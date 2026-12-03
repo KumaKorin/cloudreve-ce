@@ -128,6 +128,8 @@ type Dep interface {
 	IoIntenseQueue(ctx context.Context) queue.Queue
 	// RemoteDownloadQueue Get a singleton queue.Queue instance for remote download tasks.
 	RemoteDownloadQueue(ctx context.Context) queue.Queue
+	// SHA256Queue Get a singleton queue.Queue instance for streaming SHA-256 / SHA-1 extraction.
+	SHA256Queue(ctx context.Context) queue.Queue
 	// NodePool Get a singleton cluster.NodePool instance for node pool management.
 	NodePool(ctx context.Context) (cluster.NodePool, error)
 	// TaskRegistry Get a singleton queue.TaskRegistry instance for task registration.
@@ -182,6 +184,7 @@ type dependency struct {
 	entityRecycleQueue    queue.Queue
 	slaveQueue            queue.Queue
 	remoteDownloadQueue   queue.Queue
+	sha256Queue           queue.Queue
 	queueReloadLocks      map[setting.QueueType]*sync.Mutex
 	ioIntenseQueueTask    queue.Task
 	mediaMeta             mediameta.Extractor
@@ -646,6 +649,26 @@ func (d *dependency) ThumbQueue(ctx context.Context) queue.Queue {
 	})
 }
 
+func (d *dependency) SHA256Queue(ctx context.Context) queue.Queue {
+	return d.queueWithReload(ctx, setting.QueueTypeSHA256, &d.sha256Queue, func() queue.Queue {
+		settings := d.SettingProvider()
+		queueSetting := settings.Queue(ctx, setting.QueueTypeSHA256)
+		var t inventory.TaskClient
+		if d.ConfigProvider().System().Mode == conf.MasterMode {
+			t = d.TaskClient()
+		}
+		return queue.New(d.Logger(), t, nil, d,
+			queue.WithBackoffFactor(queueSetting.BackoffFactor),
+			queue.WithMaxRetry(queueSetting.MaxRetry),
+			queue.WithBackoffMaxDuration(queueSetting.BackoffMaxDuration),
+			queue.WithRetryDelay(queueSetting.RetryDelay),
+			queue.WithWorkerCount(queueSetting.WorkerNum),
+			queue.WithName("SHA256Queue"),
+			queue.WithMaxTaskExecution(queueSetting.MaxExecution),
+		)
+	})
+}
+
 func (d *dependency) MediaMetaQueue(ctx context.Context) queue.Queue {
 	return d.queueWithReload(ctx, setting.QueueTypeMediaMeta, &d.mediaMetaQueue, func() queue.Queue {
 		settings := d.SettingProvider()
@@ -895,6 +918,14 @@ func (d *dependency) Shutdown(ctx context.Context) error {
 		wg.Add(1)
 		go func() {
 			d.thumbQueue.Shutdown()
+			defer wg.Done()
+		}()
+	}
+
+	if d.sha256Queue != nil {
+		wg.Add(1)
+		go func() {
+			d.sha256Queue.Shutdown()
 			defer wg.Done()
 		}()
 	}

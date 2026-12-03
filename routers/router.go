@@ -1078,6 +1078,17 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
 						controllers.AdminDeletePolicy,
 					)
+					// 查询/触发存量 SHA-256 补齐
+					policy.GET("sha256/backfill/:id",
+						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
+						controllers.AdminGetPolicySHA256BackfillStatus,
+					)
+					policy.POST("sha256/backfill/:id",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromUri[adminsvc.SingleStoragePolicyService](adminsvc.GetStoragePolicyParamCtx{}),
+						controllers.FromJSON[adminsvc.PolicySHA256BackfillActionService](adminsvc.PolicySHA256BackfillActionParamCtx{}),
+						controllers.AdminPolicySHA256Backfill,
+					)
 				}
 
 				node := admin.Group("node")
@@ -1248,6 +1259,11 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 					entity.GET("url/:id",
 						controllers.FromUri[adminsvc.SingleEntityService](adminsvc.SingleEntityParamCtx{}),
 						controllers.AdminGetEntityUrl,
+					)
+					// List duplicate blobs by SHA-256
+					entity.POST("duplicates",
+						controllers.FromJSON[adminsvc.ListDuplicateEntitiesService](adminsvc.ListDuplicateEntitiesParamCtx{}),
+						controllers.AdminListDuplicateEntities,
 					)
 				}
 

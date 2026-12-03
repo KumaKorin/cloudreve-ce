@@ -664,3 +664,34 @@ func AdminBatchDeleteOAuthClient(c *gin.Context) {
 	}
 	c.JSON(200, serializer.Response{})
 }
+
+func AdminGetPolicySHA256BackfillStatus(c *gin.Context) {
+	idService := ParametersFromContext[*admin.SingleStoragePolicyService](c, admin.GetStoragePolicyParamCtx{})
+	res, err := admin.GetPolicySHA256BackfillStatus(idService.ID)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+func AdminPolicySHA256Backfill(c *gin.Context) {
+	idService := ParametersFromContext[*admin.SingleStoragePolicyService](c, admin.GetStoragePolicyParamCtx{})
+	service := ParametersFromContext[*admin.PolicySHA256BackfillActionService](c, admin.PolicySHA256BackfillActionParamCtx{})
+	res, err := service.Execute(c, idService.ID)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+func AdminListDuplicateEntities(c *gin.Context) {
+	service := ParametersFromContext[*admin.ListDuplicateEntitiesService](c, admin.ListDuplicateEntitiesParamCtx{})
+	res, err := service.List(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
