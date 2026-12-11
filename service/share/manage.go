@@ -27,6 +27,7 @@ type (
 		Expire          int    `json:"expire"`
 		ShareView       bool                        `json:"share_view"`
 		ShowReadMe      bool                        `json:"show_readme"`
+		Note            string                      `json:"note" binding:"omitempty,max=100"`
 		Permissions     *types.PermissionSettingReq `json:"permissions"`
 	}
 	ShareCreateParamCtx struct{}
@@ -91,6 +92,7 @@ func (service *ShareCreateService) Upsert(c *gin.Context, existed int) (string, 
 		ExistedShareID:  existed,
 		ShareView:       service.ShareView,
 		ShowReadMe:      service.ShowReadMe,
+		Note:            service.Note,
 		Permissions:     service.Permissions,
 	})
 	if err != nil {
