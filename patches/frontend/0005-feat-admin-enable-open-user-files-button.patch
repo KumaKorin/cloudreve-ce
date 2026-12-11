@@ -1,7 +1,8 @@
-From 8e16ba843d692123ceb963077e6fe5f72ce77369 Mon Sep 17 00:00:00 2001
+From 413be729461386676bfb10380c8de70a13ce9c93 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
 Date: Wed, 2 Dec 2026 00:14:41 +0800
-Subject: [PATCH] feat(admin): enable Open User Files button without Pro prompt
+Subject: [PATCH 5/7] feat(admin): enable Open User Files button without Pro
+ prompt
 
 Open the user's file space (cloudreve://<hash_id>@my) in a new tab instead of showing the Pro-only dialog.
 ---

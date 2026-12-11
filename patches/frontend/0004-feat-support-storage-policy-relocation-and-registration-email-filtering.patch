@@ -1,7 +1,7 @@
-From 2f1d5d748a1e1d544aa8aa3c385a8f1f3f015279 Mon Sep 17 00:00:00 2001
+From 9300d3a56decd976f47155b6e75981a8f0c0f3c4 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
 Date: Sun, 18 Oct 2026 21:16:54 +0800
-Subject: [PATCH] feat: support storage policy relocation and registration
+Subject: [PATCH 4/7] feat: support storage policy relocation and registration
  email filtering
 
 ---
@@ -15,10 +15,10 @@ Subject: [PATCH] feat: support storage policy relocation and registration
  .../Pages/Tasks/TaskSummaryTitle.tsx          |  26 ++++
  src/redux/globalStateSlice.ts                 |  19 +++
  9 files changed, 285 insertions(+), 17 deletions(-)
- create mode 100644 frontend/src/component/FileManager/Dialogs/Relocate.tsx
+ create mode 100644 src/component/FileManager/Dialogs/Relocate.tsx
 
 diff --git a/src/api/api.ts b/src/api/api.ts
-index 5619c3f..b6f33cd 100644
+index 60ddae3..2328d34 100644
 --- a/src/api/api.ts
 +++ b/src/api/api.ts
 @@ -111,6 +111,7 @@ import {
@@ -227,10 +227,10 @@ index 80be571..0d95533 100644
          <CascadingMenuItem onClick={onClick(() => dispatch(resetThumbnails(targets)))}>
            <ListItemIcon>
 diff --git a/src/component/FileManager/Dialogs/Dialogs.tsx b/src/component/FileManager/Dialogs/Dialogs.tsx
-index 9e4b50e..61ca7a4 100644
+index dbac347..f43fbca 100644
 --- a/src/component/FileManager/Dialogs/Dialogs.tsx
 +++ b/src/component/FileManager/Dialogs/Dialogs.tsx
-@@ -29,6 +29,7 @@ import { useAppSelector } from "../../../redux/hooks.ts";
+@@ -30,6 +30,7 @@ import { useAppSelector } from "../../../redux/hooks.ts";
  import CreateArchive from "./CreateArchive.tsx";
  import ExtractArchive from "./ExtractArchive.tsx";
  import CreateRemoteDownload from "./CreateRemoteDownload.tsx";
@@ -238,7 +238,7 @@ index 9e4b50e..61ca7a4 100644
  import AdvanceSearch from "../Search/AdvanceSearch/AdvanceSearch.tsx";
  import React from "react";
  import ColumnSetting from "../Explorer/ListView/ColumnSetting.tsx";
-@@ -39,6 +40,7 @@ const Dialogs = () => {
+@@ -40,6 +41,7 @@ const Dialogs = () => {
    const showCreateArchive = useAppSelector((state) => state.globalState.createArchiveDialogOpen);
    const showExtractArchive = useAppSelector((state) => state.globalState.extractArchiveDialogOpen);
    const showRemoteDownload = useAppSelector((state) => state.globalState.remoteDownloadDialogOpen);
@@ -246,7 +246,7 @@ index 9e4b50e..61ca7a4 100644
    const showAdvancedSearch = useAppSelector((state) => state.globalState.advanceSearchOpen);
    const showListViewColumnSetting = useAppSelector((state) => state.globalState.listViewColumnSettingDialogOpen);
    const directLink = useAppSelector((state) => state.globalState.directLinkDialogOpen);
-@@ -76,6 +78,7 @@ const Dialogs = () => {
+@@ -78,6 +80,7 @@ const Dialogs = () => {
        {showCreateArchive != undefined && <CreateArchive />}
        {showExtractArchive != undefined && <ExtractArchive />}
        {showRemoteDownload != undefined && <CreateRemoteDownload />}
@@ -438,10 +438,10 @@ index cf02651..6413f61 100644
        return (
          <Typography variant={"inherit"}>
 diff --git a/src/redux/globalStateSlice.ts b/src/redux/globalStateSlice.ts
-index 0bb74d0..43257cb 100644
+index 7bdface..0811043 100644
 --- a/src/redux/globalStateSlice.ts
 +++ b/src/redux/globalStateSlice.ts
-@@ -199,6 +199,10 @@ export interface GlobalStateSlice {
+@@ -204,6 +204,10 @@ export interface GlobalStateSlice {
    createArchiveDialogOpen?: boolean;
    createArchiveDialogFiles?: FileResponse[];
  
@@ -452,7 +452,7 @@ index 0bb74d0..43257cb 100644
    // Extract archive dialog
    extractArchiveDialogOpen?: boolean;
    extractArchiveDialogFile?: FileResponse;
-@@ -458,6 +462,19 @@ export const globalStateSlice = createSlice({
+@@ -465,6 +469,19 @@ export const globalStateSlice = createSlice({
      closeCreateArchiveDialog: (state) => {
        state.createArchiveDialogOpen = false;
      },
@@ -472,7 +472,7 @@ index 0bb74d0..43257cb 100644
      setBatchDownloadLogDialog: (
        state,
        action: PayloadAction<{
-@@ -961,4 +978,6 @@ export const {
+@@ -990,4 +1007,6 @@ export const {
    clearOAuthApp,
    setDesktopMountSetupDialog,
    closeDesktopMountSetupDialog,

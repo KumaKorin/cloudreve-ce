@@ -1,7 +1,7 @@
-From 6fe71680523f478ea8301c10d3656dcb4cb927fc Mon Sep 17 00:00:00 2001
+From be4fd42880204de9c17b39cb7288813359a6f2aa Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
 Date: Thu, 3 Dec 2026 00:17:04 +0800
-Subject: [PATCH] fix(task): define relocate TaskType and preload storage
+Subject: [PATCH 6/7] fix(task): define relocate TaskType and preload storage
  policy options
 
 Add missing TaskType.relocate enum entry so relocate tasks render the correct title, icon, progress steps, and admin filter option instead of falling back to extract_archive. Also preload policyOptionCache in user and admin task lists so the target storage policy name resolves reliably.
@@ -92,5 +92,5 @@ index 9cb77bd..7ad2e03 100644
      if (autoRefresh && !interval.current) {
        interval.current = setInterval(() => {
 -- 
-2.52.0.windows.1
+2.51.2.windows.1
 
