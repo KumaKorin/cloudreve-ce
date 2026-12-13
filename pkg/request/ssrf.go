@@ -36,6 +36,13 @@ var trackerAllowedSchemes = map[string]struct{}{
 	"wss":   {},
 }
 
+var magnetExternalURLKeys = map[string]struct{}{
+	"tr": {},
+	"ws": {},
+	"xs": {},
+	"as": {},
+}
+
 var bannedHostnames = map[string]struct{}{
 	"localhost":             {},
 	"localhost.localdomain": {},
@@ -105,6 +112,101 @@ func ValidateExternalURL(ctx context.Context, raw string, opt SSRFOptions) error
 	}
 
 	return validateHost(ctx, u.Hostname(), opt)
+}
+
+// SanitizeExternalURL validates a user-supplied URL for server-side fetching.
+// For non-magnet URLs it behaves like ValidateExternalURL, returning ErrUnsafeURL
+// if the target is unsafe. For magnet links, instead of rejecting the whole
+// download, unsafe, malformed, or unresolvable tr=/ws=/xs=/as= entries are
+// stripped from the returned URL and reported in stripped.
+func SanitizeExternalURL(ctx context.Context, raw string, opt SSRFOptions) (string, []string, error) {
+	if opt.Disabled {
+		return raw, nil, nil
+	}
+
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil, fmt.Errorf("empty URL: %w", ErrUnsafeURL)
+	}
+
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse URL: %w", ErrUnsafeURL)
+	}
+
+	scheme := strings.ToLower(u.Scheme)
+	if _, ok := downloadAllowedSchemes[scheme]; !ok {
+		return "", nil, fmt.Errorf("scheme %q not allowed: %w", u.Scheme, ErrUnsafeURL)
+	}
+
+	if scheme == "magnet" {
+		sanitized, stripped := sanitizeMagnet(ctx, u, opt)
+		return sanitized, stripped, nil
+	}
+
+	if err := validateHost(ctx, u.Hostname(), opt); err != nil {
+		return "", nil, err
+	}
+
+	return trimmed, nil, nil
+}
+
+func sanitizeMagnet(ctx context.Context, u *url.URL, opt SSRFOptions) (string, []string) {
+	if u.RawQuery == "" {
+		return u.String(), nil
+	}
+
+	parts := strings.Split(u.RawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	var stripped []string
+
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+
+		rawKey, rawVal, _ := strings.Cut(part, "=")
+		key, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			key = rawKey
+		}
+		lowerKey := strings.ToLower(strings.TrimSpace(key))
+		if _, isExternalURLKey := magnetExternalURLKeys[lowerKey]; !isExternalURLKey {
+			kept = append(kept, part)
+			continue
+		}
+
+		val, err := url.QueryUnescape(rawVal)
+		if err != nil {
+			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, rawVal))
+			continue
+		}
+
+		trimmedVal := strings.TrimSpace(val)
+		sub, err := url.Parse(trimmedVal)
+		if err != nil {
+			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
+			continue
+		}
+
+		subScheme := strings.ToLower(sub.Scheme)
+		if _, ok := trackerAllowedSchemes[subScheme]; ok {
+			if sub.Hostname() == "" || validateHost(ctx, sub.Hostname(), opt) != nil {
+				stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
+				continue
+			}
+			kept = append(kept, part)
+		} else if subScheme != "" && subScheme != "dht" && subScheme != "urn" {
+			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
+			continue
+		} else {
+			kept = append(kept, part)
+		}
+	}
+
+	sanitizedURL := *u
+	sanitizedURL.RawQuery = strings.Join(kept, "&")
+	return sanitizedURL.String(), stripped
 }
 
 func validateMagnet(ctx context.Context, u *url.URL, opt SSRFOptions) error {

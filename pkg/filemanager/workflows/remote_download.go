@@ -180,14 +180,20 @@ func (m *RemoteDownloadTask) createDownloadTask(ctx context.Context, dep depende
 	// SSRF policy is owned by the node that actually performs the fetch.
 	// Validate the user-supplied URL (m.state.SrcUri) against the assigned
 	// node's URLValidation policy, with the operator-configured site URL
-	// host(s) always added to the allowlist. We don't validate SrcFileUri
-	// resolution because that's a Cloudreve-internal entity URL pointing at
-	// the user's own torrent file.
+	// host(s) always added to the allowlist. For magnet links, unsafe
+	// tr=/ws=/xs=/as= entries are stripped instead of failing the download.
+	// We don't validate SrcFileUri resolution because that's a
+	// Cloudreve-internal entity URL pointing at the user's own torrent file.
 	if m.state.SrcUri != "" {
 		opt := buildSSRFOptions(ctx, dep, m.node.Settings(ctx))
-		if err := request.ValidateExternalURL(ctx, m.state.SrcUri, opt); err != nil {
+		sanitized, stripped, err := request.SanitizeExternalURL(ctx, m.state.SrcUri, opt)
+		if err != nil {
 			return task.StatusError, fmt.Errorf("url rejected: %s (%w)", err, queue.CriticalErr)
 		}
+		if len(stripped) > 0 {
+			m.l.Warning("stripped %d unsafe tracker/source param(s) from magnet URL: %v", len(stripped), stripped)
+		}
+		torrentUrl = sanitized
 	}
 
 	if m.state.SrcFileUri != "" {
