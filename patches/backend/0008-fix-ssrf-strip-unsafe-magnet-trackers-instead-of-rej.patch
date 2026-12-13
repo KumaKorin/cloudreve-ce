@@ -1,0 +1,261 @@
+From 77beddbe45372c7465b1c7db261f87a4119f6880 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 07:41:54 +0800
+Subject: [PATCH] fix(ssrf): strip unsafe magnet trackers instead of rejecting
+ download
+
+---
+ pkg/filemanager/workflows/remote_download.go |  14 ++-
+ pkg/request/ssrf.go                          | 102 +++++++++++++++++++
+ pkg/request/ssrftest/ssrf_test.go            |  82 +++++++++++++++
+ 3 files changed, 194 insertions(+), 4 deletions(-)
+
+diff --git a/pkg/filemanager/workflows/remote_download.go b/pkg/filemanager/workflows/remote_download.go
+index 897ce56..3f4d5a9 100644
+--- a/pkg/filemanager/workflows/remote_download.go
++++ b/pkg/filemanager/workflows/remote_download.go
+@@ -180,14 +180,20 @@ func (m *RemoteDownloadTask) createDownloadTask(ctx context.Context, dep depende
+ 	// SSRF policy is owned by the node that actually performs the fetch.
+ 	// Validate the user-supplied URL (m.state.SrcUri) against the assigned
+ 	// node's URLValidation policy, with the operator-configured site URL
+-	// host(s) always added to the allowlist. We don't validate SrcFileUri
+-	// resolution because that's a Cloudreve-internal entity URL pointing at
+-	// the user's own torrent file.
++	// host(s) always added to the allowlist. For magnet links, unsafe
++	// tr=/ws=/xs=/as= entries are stripped instead of failing the download.
++	// We don't validate SrcFileUri resolution because that's a
++	// Cloudreve-internal entity URL pointing at the user's own torrent file.
+ 	if m.state.SrcUri != "" {
+ 		opt := buildSSRFOptions(ctx, dep, m.node.Settings(ctx))
+-		if err := request.ValidateExternalURL(ctx, m.state.SrcUri, opt); err != nil {
++		sanitized, stripped, err := request.SanitizeExternalURL(ctx, m.state.SrcUri, opt)
++		if err != nil {
+ 			return task.StatusError, fmt.Errorf("url rejected: %s (%w)", err, queue.CriticalErr)
+ 		}
++		if len(stripped) > 0 {
++			m.l.Warning("stripped %d unsafe tracker/source param(s) from magnet URL: %v", len(stripped), stripped)
++		}
++		torrentUrl = sanitized
+ 	}
+ 
+ 	if m.state.SrcFileUri != "" {
+diff --git a/pkg/request/ssrf.go b/pkg/request/ssrf.go
+index bc919b6..485b0b3 100644
+--- a/pkg/request/ssrf.go
++++ b/pkg/request/ssrf.go
+@@ -36,6 +36,13 @@ var trackerAllowedSchemes = map[string]struct{}{
+ 	"wss":   {},
+ }
+ 
++var magnetExternalURLKeys = map[string]struct{}{
++	"tr": {},
++	"ws": {},
++	"xs": {},
++	"as": {},
++}
++
+ var bannedHostnames = map[string]struct{}{
+ 	"localhost":             {},
+ 	"localhost.localdomain": {},
+@@ -107,6 +114,101 @@ func ValidateExternalURL(ctx context.Context, raw string, opt SSRFOptions) error
+ 	return validateHost(ctx, u.Hostname(), opt)
+ }
+ 
++// SanitizeExternalURL validates a user-supplied URL for server-side fetching.
++// For non-magnet URLs it behaves like ValidateExternalURL, returning ErrUnsafeURL
++// if the target is unsafe. For magnet links, instead of rejecting the whole
++// download, unsafe, malformed, or unresolvable tr=/ws=/xs=/as= entries are
++// stripped from the returned URL and reported in stripped.
++func SanitizeExternalURL(ctx context.Context, raw string, opt SSRFOptions) (string, []string, error) {
++	if opt.Disabled {
++		return raw, nil, nil
++	}
++
++	trimmed := strings.TrimSpace(raw)
++	if trimmed == "" {
++		return "", nil, fmt.Errorf("empty URL: %w", ErrUnsafeURL)
++	}
++
++	u, err := url.Parse(trimmed)
++	if err != nil {
++		return "", nil, fmt.Errorf("parse URL: %w", ErrUnsafeURL)
++	}
++
++	scheme := strings.ToLower(u.Scheme)
++	if _, ok := downloadAllowedSchemes[scheme]; !ok {
++		return "", nil, fmt.Errorf("scheme %q not allowed: %w", u.Scheme, ErrUnsafeURL)
++	}
++
++	if scheme == "magnet" {
++		sanitized, stripped := sanitizeMagnet(ctx, u, opt)
++		return sanitized, stripped, nil
++	}
++
++	if err := validateHost(ctx, u.Hostname(), opt); err != nil {
++		return "", nil, err
++	}
++
++	return trimmed, nil, nil
++}
++
++func sanitizeMagnet(ctx context.Context, u *url.URL, opt SSRFOptions) (string, []string) {
++	if u.RawQuery == "" {
++		return u.String(), nil
++	}
++
++	parts := strings.Split(u.RawQuery, "&")
++	kept := make([]string, 0, len(parts))
++	var stripped []string
++
++	for _, part := range parts {
++		if part == "" {
++			continue
++		}
++
++		rawKey, rawVal, _ := strings.Cut(part, "=")
++		key, err := url.QueryUnescape(rawKey)
++		if err != nil {
++			key = rawKey
++		}
++		lowerKey := strings.ToLower(strings.TrimSpace(key))
++		if _, isExternalURLKey := magnetExternalURLKeys[lowerKey]; !isExternalURLKey {
++			kept = append(kept, part)
++			continue
++		}
++
++		val, err := url.QueryUnescape(rawVal)
++		if err != nil {
++			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, rawVal))
++			continue
++		}
++
++		trimmedVal := strings.TrimSpace(val)
++		sub, err := url.Parse(trimmedVal)
++		if err != nil {
++			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
++			continue
++		}
++
++		subScheme := strings.ToLower(sub.Scheme)
++		if _, ok := trackerAllowedSchemes[subScheme]; ok {
++			if sub.Hostname() == "" || validateHost(ctx, sub.Hostname(), opt) != nil {
++				stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
++				continue
++			}
++			kept = append(kept, part)
++		} else if subScheme != "" && subScheme != "dht" && subScheme != "urn" {
++			stripped = append(stripped, fmt.Sprintf("%s=%s", lowerKey, trimmedVal))
++			continue
++		} else {
++			kept = append(kept, part)
++		}
++	}
++
++	sanitizedURL := *u
++	sanitizedURL.RawQuery = strings.Join(kept, "&")
++	return sanitizedURL.String(), stripped
++}
++
+ func validateMagnet(ctx context.Context, u *url.URL, opt SSRFOptions) error {
+ 	q := u.Query()
+ 	for _, key := range []string{"tr", "ws", "xs", "as"} {
+diff --git a/pkg/request/ssrftest/ssrf_test.go b/pkg/request/ssrftest/ssrf_test.go
+index 995f5dd..15f6837 100644
+--- a/pkg/request/ssrftest/ssrf_test.go
++++ b/pkg/request/ssrftest/ssrf_test.go
+@@ -5,6 +5,8 @@ package ssrftest
+ 
+ import (
+ 	"context"
++	"errors"
++	"net"
+ 	"testing"
+ 
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
+@@ -161,3 +163,83 @@ func TestValidateExternalURL_Magnet(t *testing.T) {
+ 		"magnet:?xt=urn:btih:abc&tr=udp://tracker.opentrackr.org:1337/announce",
+ 		request.SSRFOptions{}))
+ }
++
++func TestSanitizeExternalURL_MagnetStripsUnsafe(t *testing.T) {
++	ctx := context.Background()
++
++	// DHT-only magnet (no tracker/web seed) is unchanged.
++	dhtOnly := "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a"
++	sanitized, stripped, err := request.SanitizeExternalURL(ctx, dhtOnly, request.SSRFOptions{})
++	assert.NoError(t, err)
++	assert.Equal(t, dhtOnly, sanitized)
++	assert.Empty(t, stripped)
++
++	// Mixed magnet: unsafe tr/ws/xs/as entries are stripped while preserving xt, dn, dht, and safe trackers.
++	mixed := "magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a" +
++		"&dn=My+File" +
++		"&tr=http://127.0.0.1:7777/announce" +
++		"&tr=http://[::1]:8080/a" +
++		"&tr=http://localhost/a" +
++		"&tr=udp://1.1.1.1:1337/announce" +
++		"&ws=http://10.0.0.1/seed" +
++		"&as=http://0.0.0.0/a" +
++		"&TR=http://192.168.1.1/a" +
++		"&xs=file:///etc/passwd" +
++		"&tr=dht://1234.dht/announce"
++	sanitized, stripped, err = request.SanitizeExternalURL(ctx, mixed, request.SSRFOptions{})
++	assert.NoError(t, err)
++	assert.Equal(t,
++		"magnet:?xt=urn:btih:c12fe1c06bba254a9dc9f519b335aa7c1367a88a&dn=My+File&tr=udp://1.1.1.1:1337/announce&tr=dht://1234.dht/announce",
++		sanitized,
++	)
++	assert.Len(t, stripped, 7)
++
++	// Magnet where all trackers are unsafe falls back to DHT-only magnet without error.
++	allUnsafe := "magnet:?xt=urn:btih:abc&tr=http://127.0.0.1:7777/announce"
++	sanitized, stripped, err = request.SanitizeExternalURL(ctx, allUnsafe, request.SSRFOptions{})
++	assert.NoError(t, err)
++	assert.Equal(t, "magnet:?xt=urn:btih:abc", sanitized)
++	assert.Equal(t, []string{"tr=http://127.0.0.1:7777/announce"}, stripped)
++
++	// Unresolvable tracker hostname is stripped without failing the magnet download.
++	failingResolver := &net.Resolver{
++		PreferGo: true,
++		Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
++			return nil, errors.New("dns lookup failed")
++		},
++	}
++	withDeadTracker := "magnet:?xt=urn:btih:abc&tr=udp://dead.invalid:1337/announce&tr=udp://1.1.1.1:1337/announce"
++	sanitized, stripped, err = request.SanitizeExternalURL(ctx, withDeadTracker, request.SSRFOptions{Resolver: failingResolver})
++	assert.NoError(t, err)
++	assert.Equal(t, "magnet:?xt=urn:btih:abc&tr=udp://1.1.1.1:1337/announce", sanitized)
++	assert.Equal(t, []string{"tr=udp://dead.invalid:1337/announce"}, stripped)
++
++	// AllowedHosts and Disabled preserve loopback trackers.
++	loopbackMagnet := "magnet:?xt=urn:btih:abc&tr=http://127.0.0.1:7777/announce"
++	sanitized, stripped, err = request.SanitizeExternalURL(ctx, loopbackMagnet, request.SSRFOptions{AllowedHosts: []string{"127.0.0.1"}})
++	assert.NoError(t, err)
++	assert.Equal(t, loopbackMagnet, sanitized)
++	assert.Empty(t, stripped)
++
++	sanitized, stripped, err = request.SanitizeExternalURL(ctx, loopbackMagnet, request.SSRFOptions{Disabled: true})
++	assert.NoError(t, err)
++	assert.Equal(t, loopbackMagnet, sanitized)
++	assert.Empty(t, stripped)
++}
++
++func TestSanitizeExternalURL_NonMagnet(t *testing.T) {
++	ctx := context.Background()
++
++	sanitized, stripped, err := request.SanitizeExternalURL(ctx, "http://1.1.1.1/file.zip", request.SSRFOptions{})
++	assert.NoError(t, err)
++	assert.Equal(t, "http://1.1.1.1/file.zip", sanitized)
++	assert.Empty(t, stripped)
++
++	for _, raw := range []string{
++		"http://127.0.0.1:7777/secret",
++		"file:///etc/passwd",
++	} {
++		_, _, err := request.SanitizeExternalURL(ctx, raw, request.SSRFOptions{})
++		assert.ErrorIs(t, err, request.ErrUnsafeURL, "raw=%q", raw)
++	}
++}
+-- 
+2.51.2.windows.1
+
