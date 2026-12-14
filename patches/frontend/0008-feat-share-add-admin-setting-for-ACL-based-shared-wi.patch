@@ -1,0 +1,96 @@
+From 49a855f64d4e8fea9d7f62a79d52b0c956c61b85 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 07:58:21 +0800
+Subject: [PATCH] feat(share): add admin setting for ACL-based shared-with-me
+ mode
+
+---
+ src/api/site.ts                               |  1 +
+ src/component/Admin/Settings/Settings.tsx     |  1 +
+ .../Settings/UserSession/UserSession.tsx      | 24 +++++++++++++++++++
+ .../FileManager/Explorer/EmptyFileList.tsx    | 10 ++++++++
+ 4 files changed, 36 insertions(+)
+
+diff --git a/src/api/site.ts b/src/api/site.ts
+index 4aae8de..a1477fa 100644
+--- a/src/api/site.ts
++++ b/src/api/site.ts
+@@ -52,6 +52,7 @@ export interface SiteConfig {
+   thumb_exts?: string[];
+   show_encryption_status?: boolean;
+   full_text_search?: boolean;
++  shared_with_me_mode?: string;
+ }
+ 
+ export interface CaptchaResponse {
+diff --git a/src/component/Admin/Settings/Settings.tsx b/src/component/Admin/Settings/Settings.tsx
+index 1950807..be97d22 100644
+--- a/src/component/Admin/Settings/Settings.tsx
++++ b/src/component/Admin/Settings/Settings.tsx
+@@ -194,6 +194,7 @@ const Settings = () => {
+                     "filter_email_provider",
+                     "filter_email_provider_rule",
+                     "disable_sub_address_email",
++                    "shared_with_me_mode",
+                   ]}
+                 >
+                   <UserSession />
+diff --git a/src/component/Admin/Settings/UserSession/UserSession.tsx b/src/component/Admin/Settings/UserSession/UserSession.tsx
+index 6be3e77..e92c192 100644
+--- a/src/component/Admin/Settings/UserSession/UserSession.tsx
++++ b/src/component/Admin/Settings/UserSession/UserSession.tsx
+@@ -127,6 +127,30 @@ const UserSession = () => {
+                 <NoMarginHelperText>{t("settings.defaultGroupDes")}</NoMarginHelperText>
+               </FormControl>
+             </SettingForm>
++            <SettingForm title={t("settings.sharedWithMeMode")} lgWidth={5}>
++              <FormControl>
++                <DenseSelect
++                  value={values.shared_with_me_mode || "link"}
++                  onChange={(e) =>
++                    setSettings({
++                      shared_with_me_mode: e.target.value as string,
++                    })
++                  }
++                >
++                  <SquareMenuItem value="link">
++                    <ListItemText slotProps={{ primary: { variant: "body2" } }}>
++                      {t("settings.sharedWithMeLinkMode")}
++                    </ListItemText>
++                  </SquareMenuItem>
++                  <SquareMenuItem value="acl">
++                    <ListItemText slotProps={{ primary: { variant: "body2" } }}>
++                      {t("settings.sharedWithMeAclMode")}
++                    </ListItemText>
++                  </SquareMenuItem>
++                </DenseSelect>
++                <NoMarginHelperText>{t("settings.sharedWithMeAclDes")}</NoMarginHelperText>
++              </FormControl>
++            </SettingForm>
+             <SettingForm title={t("settings.defaultSymbolics")} lgWidth={5} pro>
+               <FormControl>
+                 <SharesInput />
+diff --git a/src/component/FileManager/Explorer/EmptyFileList.tsx b/src/component/FileManager/Explorer/EmptyFileList.tsx
+index 3ffba71..1647e2d 100644
+--- a/src/component/FileManager/Explorer/EmptyFileList.tsx
++++ b/src/component/FileManager/Explorer/EmptyFileList.tsx
+@@ -47,6 +47,16 @@ export const SearchLimitReached = () => {
+ 
+ export const SharedWithMeEmpty = () => {
+   const { t } = useTranslation("application");
++  const sharedWithMeMode = useAppSelector((state) => state.siteConfig.explorer.config.shared_with_me_mode);
++
++  if (sharedWithMeMode === "acl") {
++    return (
++      <Nothing
++        primary={t("application:fileManager.shareWithMeEmpty")}
++        secondary={t("application:fileManager.shareWithMeAclEmptyDes")}
++      />
++    );
++  }
+ 
+   return (
+     <Stack spacing={1}>
+-- 
+2.51.2.windows.1
+
