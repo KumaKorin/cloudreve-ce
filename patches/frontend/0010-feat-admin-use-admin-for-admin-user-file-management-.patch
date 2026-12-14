@@ -1,0 +1,332 @@
+From d53c4e38acac2f86043df5dd159f4ecc7ed1afbc Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 09:37:20 +0800
+Subject: [PATCH] feat(admin): use @admin for admin user file management with
+ warning banner and updated labels
+
+---
+ public/locales/en-US/application.json         | 11 ++++------
+ public/locales/zh-CN/application.json         | 11 ++++------
+ public/locales/zh-TW/application.json         | 11 ++++------
+ .../Admin/User/UserDialog/UserForm.tsx        |  9 ++-------
+ .../ContextMenu/useActionDisplayOpt.ts        | 10 ++++------
+ src/component/FileManager/FileManager.tsx     | 20 +++++++++++++++++--
+ .../FileManager/TopBar/BreadcrumbButton.tsx   |  5 +++++
+ src/component/FileManager/TreeView/Pinned.tsx |  5 ++++-
+ .../FileManager/TreeView/TreeNavigation.tsx   |  5 +++--
+ src/redux/thunks/filemanager.ts               |  1 +
+ src/util/uri.ts                               |  5 +++++
+ 11 files changed, 54 insertions(+), 39 deletions(-)
+
+diff --git a/public/locales/en-US/application.json b/public/locales/en-US/application.json
+index 34d6051..beb6971 100644
+--- a/public/locales/en-US/application.json
++++ b/public/locales/en-US/application.json
+@@ -109,7 +109,9 @@
+     "searchFiles": "Search files...",
+     "showMore": "More",
+     "myFiles": "My Files",
+-    "hisFiles": "His/Her files",
++    "hisFiles": "Their files",
++    "hisFilesAdmin": "Their files (Admin)",
++    "adminModeTip": "You are directly managing this user's files with administrator privileges. Any edits, moves, or deletions will take effect immediately — please proceed with caution.",
+     "myShare": "Shared by me",
+     "trash": "Trash",
+     "sharedWithMe": "Shared with me",
+@@ -1093,12 +1095,7 @@
+     "validDurationDays": "{{num}} days",
+     "reportTarget": "Report target",
+     "reportReason": "Reason",
+-    "reportReasonOptions": [
+-      "Copyright infringement",
+-      "Harmful content",
+-      "Spam",
+-      "Other"
+-    ],
++    "reportReasonOptions": ["Copyright infringement", "Harmful content", "Spam", "Other"],
+     "reportDescription": "Additional description",
+     "reportAbuseSuccess": "Report submitted.",
+     "paid": "Paid",
+diff --git a/public/locales/zh-CN/application.json b/public/locales/zh-CN/application.json
+index b7cd718..90bb2c7 100644
+--- a/public/locales/zh-CN/application.json
++++ b/public/locales/zh-CN/application.json
+@@ -109,7 +109,9 @@
+     "searchFiles": "搜索文件...",
+     "showMore": "更多",
+     "myFiles": "我的文件",
+-    "hisFiles": "他的文件",
++    "hisFiles": "TA 的文件",
++    "hisFilesAdmin": "TA 的文件 (管理员)",
++    "adminModeTip": "当前正以管理员权限直接管理 TA 的文件，所有修改、移动或删除操作都会立即生效，请谨慎操作。",
+     "trash": "回收站",
+     "sharedWithMe": "与我共享",
+     "myShare": "我的分享",
+@@ -1093,12 +1095,7 @@
+     "validDurationDays": "{{num}} 天",
+     "reportTarget": "举报对象",
+     "reportReason": "原因",
+-    "reportReasonOptions": [
+-      "侵权",
+-      "有害内容",
+-      "垃圾信息",
+-      "其他"
+-    ],
++    "reportReasonOptions": ["侵权", "有害内容", "垃圾信息", "其他"],
+     "reportDescription": "补充说明",
+     "reportAbuseSuccess": "举报已提交",
+     "paid": "已支付",
+diff --git a/public/locales/zh-TW/application.json b/public/locales/zh-TW/application.json
+index 7aa85d0..c1441ef 100644
+--- a/public/locales/zh-TW/application.json
++++ b/public/locales/zh-TW/application.json
+@@ -112,7 +112,9 @@
+     "searchFiles": "搜尋檔案...",
+     "showMore": "更多",
+     "myFiles": "我的檔案",
+-    "hisFiles": "他的檔案",
++    "hisFiles": "TA 的檔案",
++    "hisFilesAdmin": "TA 的檔案 (管理員)",
++    "adminModeTip": "目前正以管理員權限直接管理 TA 的檔案，所有修改、移動或刪除操作都會立即生效，請謹慎操作。",
+     "trash": "回收站",
+     "sharedWithMe": "與我共享",
+     "myShare": "我的分享",
+@@ -1093,12 +1095,7 @@
+     "validDurationDays": "{{num}} 天",
+     "reportTarget": "舉報對象",
+     "reportReason": "原因",
+-    "reportReasonOptions": [
+-      "侵權",
+-      "有害內容",
+-      "垃圾訊息",
+-      "其他"
+-    ],
++    "reportReasonOptions": ["侵權", "有害內容", "垃圾訊息", "其他"],
+     "reportDescription": "補充說明",
+     "reportAbuseSuccess": "舉報已提交",
+     "paid": "已支付",
+diff --git a/src/component/Admin/User/UserDialog/UserForm.tsx b/src/component/Admin/User/UserDialog/UserForm.tsx
+index bab3c42..9ff9208 100644
+--- a/src/component/Admin/User/UserDialog/UserForm.tsx
++++ b/src/component/Admin/User/UserDialog/UserForm.tsx
+@@ -39,7 +39,7 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
+   const { formRef, values, setUser } = useContext(UserDialogContext);
+ 
+   const openUserFiles = useCallback(() => {
+-    window.open(`/home?path=${encodeURIComponent(`cloudreve://${values.hash_id}@my`)}`, "_blank");
++    window.open(`/home?path=${encodeURIComponent(`cloudreve://${values.hash_id}@admin`)}`, "_blank");
+   }, [values.hash_id]);
+ 
+   const removeAvatar = useCallback(() => {
+@@ -149,12 +149,7 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
+             </Typography>
+           </SettingForm>
+           <Box>
+-            <SecondaryButton
+-              sx={{ mt: 1 }}
+-              onClick={openUserFiles}
+-              variant="contained"
+-              startIcon={<OpenInNew />}
+-            >
++            <SecondaryButton sx={{ mt: 1 }} onClick={openUserFiles} variant="contained" startIcon={<OpenInNew />}>
+               {t("user.openUserFiles")}
+             </SecondaryButton>
+           </Box>
+diff --git a/src/component/FileManager/ContextMenu/useActionDisplayOpt.ts b/src/component/FileManager/ContextMenu/useActionDisplayOpt.ts
+index 225f555..5438c43 100644
+--- a/src/component/FileManager/ContextMenu/useActionDisplayOpt.ts
++++ b/src/component/FileManager/ContextMenu/useActionDisplayOpt.ts
+@@ -277,7 +277,7 @@ export const getActionOpt = (
+     targets.length == 1 &&
+     !!currentUser &&
+     groupBs.enabled(GroupPermission.share) &&
+-    (targets[0].owned || groupBs.enabled(GroupPermission.is_admin) || display.hasShareable) &&
++    (targets[0].owned || display.hasShareable) &&
+     display.orCapability &&
+     display.orCapability.enabled(NavigatorCapability.share) &&
+     (!targets[0].metadata ||
+@@ -302,7 +302,7 @@ export const getActionOpt = (
+   display.showDownload =
+     display.hasReadable && display.orCapability && display.orCapability.enabled(NavigatorCapability.download_file);
+   display.showDirectLink =
+-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
++    display.hasOwned &&
+     display.orCapability &&
+     (currentUserAnonymous?.group?.direct_link_batch_size ?? 0) >= targets.length &&
+     display.orCapability.enabled(NavigatorCapability.download_file);
+@@ -353,9 +353,7 @@ export const getActionOpt = (
+     display.hasReadable &&
+     canManageVersion(targets[0], display.orCapability);
+   display.showPermissions =
+-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
+-    display.orCapability &&
+-    display.orCapability.enabled(NavigatorCapability.set_permission);
++    display.hasOwned && display.orCapability && display.orCapability.enabled(NavigatorCapability.set_permission);
+   display.showManageShares =
+     targets.length == 1 &&
+     targets[0].shared &&
+@@ -371,7 +369,7 @@ export const getActionOpt = (
+     display.orCapability &&
+     display.orCapability.enabled(NavigatorCapability.download_file);
+   display.showRelocate =
+-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
++    display.hasOwned &&
+     !!currentUser &&
+     groupBs.enabled(GroupPermission.relocate) &&
+     display.orCapability &&
+diff --git a/src/component/FileManager/FileManager.tsx b/src/component/FileManager/FileManager.tsx
+index f0d91f9..a57602f 100644
+--- a/src/component/FileManager/FileManager.tsx
++++ b/src/component/FileManager/FileManager.tsx
+@@ -1,11 +1,13 @@
+-import { Box, Stack, useMediaQuery, useTheme } from "@mui/material";
++import { Alert, Box, Stack, useMediaQuery, useTheme } from "@mui/material";
+ import { useEffect } from "react";
+ import { useHotkeys } from "react-hotkeys-hook";
++import { useTranslation } from "react-i18next";
+ import useNavigation from "../../hooks/useNavigation.tsx";
+ import { clearSelected } from "../../redux/fileManagerSlice.ts";
+ import { resetDialogs } from "../../redux/globalStateSlice.ts";
+-import { useAppDispatch } from "../../redux/hooks.ts";
++import { useAppDispatch, useAppSelector } from "../../redux/hooks.ts";
+ import { resetFm, selectAll, shortCutDelete } from "../../redux/thunks/filemanager.ts";
++import { Filesystem } from "../../util/uri.ts";
+ import ImageViewer from "../Viewers/ImageViewer/ImageViewer.tsx";
+ import Explorer from "./Explorer/Explorer.tsx";
+ import { FmIndexContext } from "./FmIndexContext.tsx";
+@@ -27,10 +29,12 @@ export interface FileManagerProps {
+ }
+ 
+ export const FileManager = ({ index = 0, initialPath, skipRender }: FileManagerProps) => {
++  const { t } = useTranslation();
+   const dispatch = useAppDispatch();
+   const theme = useTheme();
+   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
+   const isTablet = useMediaQuery(theme.breakpoints.down("md"));
++  const currentFs = useAppSelector((state) => state.fileManager[index].current_fs);
+ 
+   useNavigation(index, initialPath);
+ 
+@@ -95,6 +99,18 @@ export const FileManager = ({ index = 0, initialPath, skipRender }: FileManagerP
+         spacing={1}
+       >
+         <NavHeader />
++        {index == FileManagerIndex.main && currentFs == Filesystem.admin && (
++          <Alert
++            severity="warning"
++            sx={{
++              mx: isMobile ? 2 : 0,
++              py: 0.25,
++              borderRadius: (theme) => `${theme.shape.borderRadius}px`,
++            }}
++          >
++            {t("navbar.adminModeTip")}
++          </Alert>
++        )}
+         <Box sx={{ display: "flex", flexGrow: 1, overflowY: "auto" }}>
+           <Explorer />
+           {index == FileManagerIndex.main && (isTablet ? <SidebarDialog /> : <Sidebar />)}
+diff --git a/src/component/FileManager/TopBar/BreadcrumbButton.tsx b/src/component/FileManager/TopBar/BreadcrumbButton.tsx
+index fe82649..d573c8d 100644
+--- a/src/component/FileManager/TopBar/BreadcrumbButton.tsx
++++ b/src/component/FileManager/TopBar/BreadcrumbButton.tsx
+@@ -108,6 +108,7 @@ export const useBreadcrumbButtons = ({
+     if (uri.is_root()) {
+       switch (uri.fs()) {
+         case Filesystem.my:
++        case Filesystem.admin:
+           if (uri.is_search()) {
+             const searchCategory = uri.query(UriQuery.category);
+             if (searchCategory.length == 1) {
+@@ -123,6 +124,9 @@ export const useBreadcrumbButtons = ({
+               }
+             }
+           }
++          if (uri.fs() == Filesystem.admin) {
++            return t("navbar.hisFilesAdmin");
++          }
+           if (uri.id()) {
+             const current = SessionManager.currentLoginOrNull();
+             if (!current || current.user.id != uri.id()) {
+@@ -160,6 +164,7 @@ export const useBreadcrumbButtons = ({
+     if (uri.is_root()) {
+       switch (uri.fs()) {
+         case Filesystem.my:
++        case Filesystem.admin:
+           if (uri.is_search()) {
+             const searchCategory = uri.query(UriQuery.category);
+             if (searchCategory.length == 1) {
+diff --git a/src/component/FileManager/TreeView/Pinned.tsx b/src/component/FileManager/TreeView/Pinned.tsx
+index 6399e32..875e024 100644
+--- a/src/component/FileManager/TreeView/Pinned.tsx
++++ b/src/component/FileManager/TreeView/Pinned.tsx
+@@ -46,7 +46,10 @@ const Pinned = memo(() => {
+             p.crUri.fs() != Filesystem.share ||
+             (p.crUri.fs() == Filesystem.share && (!p.crUri.is_root() || p.crUri.is_search()))
+           }
+-          canDrop={(p.crUri.fs() == Filesystem.share || p.crUri.fs() == Filesystem.my) && !p.crUri.is_search()}
++          canDrop={
++            (p.crUri.fs() == Filesystem.share || p.crUri.fs() == Filesystem.my || p.crUri.fs() == Filesystem.admin) &&
++            !p.crUri.is_search()
++          }
+           level={0}
+           labelOverwrite={p.name}
+           path={p.uri}
+diff --git a/src/component/FileManager/TreeView/TreeNavigation.tsx b/src/component/FileManager/TreeView/TreeNavigation.tsx
+index b57fbe2..2e21e99 100644
+--- a/src/component/FileManager/TreeView/TreeNavigation.tsx
++++ b/src/component/FileManager/TreeView/TreeNavigation.tsx
+@@ -53,7 +53,8 @@ const TreeNavigation = React.memo(
+ 
+     const pinned = usePinned();
+     const alreadyPinned = base && pinned && pinned.find((p) => p.uri == base);
+-    const showShareTree = base && currentFs && currentFs == Filesystem.share && !alreadyPinned;
++    const showShareTree =
++      base && currentFs && (currentFs == Filesystem.share || currentFs == Filesystem.admin) && !alreadyPinned;
+ 
+     useEffect(() => {
+       if (showShareTree && scrollRef && scrollRef.current) {
+@@ -79,7 +80,7 @@ const TreeNavigation = React.memo(
+               <TransitionGroup>
+                 {showShareTree && (
+                   <Collapse key={"share"}>
+-                    <TreeFiles level={0} path={base} elements={elements} />
++                    <TreeFiles level={0} path={base} elements={elements} canDrop={currentFs == Filesystem.admin} />
+                   </Collapse>
+                 )}
+                 {isLogin && (
+diff --git a/src/redux/thunks/filemanager.ts b/src/redux/thunks/filemanager.ts
+index 4e38e4e..c9ac615 100644
+--- a/src/redux/thunks/filemanager.ts
++++ b/src/redux/thunks/filemanager.ts
+@@ -749,6 +749,7 @@ export function syncViewSettings(
+     const shouldUpdatedView =
+       currentLogin &&
+       !currentLogin.user.disable_view_sync &&
++      crUri.fs() != Filesystem.admin &&
+       (parent?.owned || crUri.fs() == Filesystem.trash || crUri.fs() == Filesystem.shared_with_me);
+ 
+     const currentView: ExplorerView = {
+diff --git a/src/util/uri.ts b/src/util/uri.ts
+index f7c6f17..a94a7f3 100644
+--- a/src/util/uri.ts
++++ b/src/util/uri.ts
+@@ -7,6 +7,7 @@ const HttpUriPrefix = "http://";
+ 
+ export const Filesystem = {
+   my: "my",
++  admin: "admin",
+   share: "share",
+   shared_by_me: "shared_by_me",
+   shared_with_me: "shared_with_me",
+@@ -319,3 +320,7 @@ export default class CrUri {
+ export const newMyUri = (uid?: string): CrUri => {
+   return uid ? new CrUri(`cloudreve://${uid}@my`) : new CrUri("cloudreve://my");
+ };
++
++export const newAdminUri = (uid: string): CrUri => {
++  return new CrUri(`cloudreve://${uid}@admin`);
++};
+-- 
+2.51.2.windows.1
+

@@ -1,0 +1,746 @@
+From ed21be94014fdb3be8bddae7a874266e7368a910 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 09:37:19 +0800
+Subject: [PATCH] feat(admin): isolate @admin full-access mode from
+ least-privilege @my cross-user ACL
+
+---
+ application/constants/constants.go          |  1 +
+ pkg/filemanager/fs/dbfs/dbfs.go             | 27 ++++---
+ pkg/filemanager/fs/dbfs/manage.go           | 38 ++++++---
+ pkg/filemanager/fs/dbfs/my_navigator.go     | 88 ++++++++++----------
+ pkg/filemanager/fs/dbfs/navigator.go        |  5 ++
+ pkg/filemanager/fs/dbfs/props.go            | 11 ++-
+ pkg/filemanager/fs/dbfs/sharewithme_test.go | 90 ++++++++++++++++++++-
+ pkg/filemanager/fs/dbfs/upload.go           | 20 +++--
+ pkg/filemanager/manager/entity.go           |  3 +-
+ pkg/filemanager/manager/operation.go        |  7 +-
+ service/explorer/file.go                    |  3 +-
+ service/explorer/response.go                | 10 ++-
+ service/explorer/viewer.go                  |  5 +-
+ 13 files changed, 223 insertions(+), 85 deletions(-)
+
+diff --git a/application/constants/constants.go b/application/constants/constants.go
+index a512c43..8476eab 100644
+--- a/application/constants/constants.go
++++ b/application/constants/constants.go
+@@ -27,6 +27,7 @@ type (
+ 
+ const (
+ 	FileSystemMy           = FileSystemType("my")
++	FileSystemAdmin        = FileSystemType("admin")
+ 	FileSystemShare        = FileSystemType("share")
+ 	FileSystemTrash        = FileSystemType("trash")
+ 	FileSystemSharedWithMe = FileSystemType("shared_with_me")
+diff --git a/pkg/filemanager/fs/dbfs/dbfs.go b/pkg/filemanager/fs/dbfs/dbfs.go
+index ebb6b42..662941b 100644
+--- a/pkg/filemanager/fs/dbfs/dbfs.go
++++ b/pkg/filemanager/fs/dbfs/dbfs.go
+@@ -178,7 +178,7 @@ func (f *DBFS) List(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fi
+ 	if o.loadFilePublicMetadata {
+ 		ctx = context.WithValue(ctx, inventory.LoadFilePublicMetadata{}, true)
+ 	}
+-	if o.loadFileShareIfOwned && parent != nil && parent.OwnerID() == f.user.ID {
++	if o.loadFileShareIfOwned && parent != nil && (parent.OwnerID() == f.user.ID || isAdminNavigator(navigator)) {
+ 		ctx = context.WithValue(ctx, inventory.LoadFileShare{}, true)
+ 	}
+ 
+@@ -242,7 +242,7 @@ func (f *DBFS) Capacity(ctx context.Context, u *ent.User) (*fs.Capacity, error)
+ 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get user's group", err)
+ 	}
+ 
+-	res.Used = f.user.Storage
++	res.Used = u.Storage
+ 	res.Total = requesterGroup.MaxStorage
+ 	return res, nil
+ }
+@@ -440,7 +440,8 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
+ 			EntityStoragePolicies: make(map[int]*ent.StoragePolicy),
+ 		}
+ 
+-		if f.user.ID == target.OwnerID() {
++		isAdminNav := isAdminNavigator(navigator)
++		if f.user.ID == target.OwnerID() || isAdminNav {
+ 			extendedInfo.DirectLinks = target.Model.Edges.DirectLinks
+ 		}
+ 
+@@ -454,7 +455,7 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
+ 		}
+ 
+ 		target.FileExtendedInfo = extendedInfo
+-		if target.OwnerID() == f.user.ID || f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
++		if target.OwnerID() == f.user.ID || isAdminNav {
+ 			target.FileExtendedInfo.Shares = target.Model.Edges.Shares
+ 			if target.Model.Props != nil {
+ 				target.FileExtendedInfo.View = target.Model.Props.View
+@@ -481,7 +482,7 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
+ 			ctx = WithBypassOwnerCheck(ctx)
+ 		}
+ 
+-		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
++		if isAdminNavigator(navigator) {
+ 			ctx = WithBypassOwnerCheck(ctx)
+ 		}
+ 
+@@ -586,8 +587,7 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
+ 	}
+ 
+ 	// Require Read or List permission
+-	if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+-		// Administrator browsing another user's files (read-only).
++	if isAdminNavigator(navigator) {
+ 		ctx = WithBypassOwnerCheck(ctx)
+ 	}
+ 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
+@@ -785,6 +785,8 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
+ 		switch pathFs {
+ 		case constants.FileSystemMy:
+ 			n = NewMyNavigator(f.user, f.fileClient, f.userClient, f.l, config, f.hasher)
++		case constants.FileSystemAdmin:
++			n = NewAdminMyNavigator(f.user, f.fileClient, f.userClient, f.l, config, f.hasher)
+ 		case constants.FileSystemShare:
+ 			n = NewShareNavigator(f.user, f.fileClient, f.shareClient, f.l, config, f.hasher)
+ 		case constants.FileSystemTrash:
+@@ -840,8 +842,8 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
+ func (f *DBFS) navigatorId(path *fs.URI) string {
+ 	uidHashed := hashid.EncodeUserID(f.hasher, f.user.ID)
+ 	switch path.FileSystem() {
+-	case constants.FileSystemMy:
+-		return fmt.Sprintf("%s/%s/%d", constants.FileSystemMy, path.ID(uidHashed), f.user.ID)
++	case constants.FileSystemMy, constants.FileSystemAdmin:
++		return fmt.Sprintf("%s/%s/%d", path.FileSystem(), path.ID(uidHashed), f.user.ID)
+ 	case constants.FileSystemShare:
+ 		return fmt.Sprintf("%s/%s/%d", constants.FileSystemShare, path.ID(uidHashed), f.user.ID)
+ 	case constants.FileSystemTrash:
+@@ -873,8 +875,11 @@ func generateSavePath(policy *ent.StoragePolicy, req *fs.UploadRequest, user *en
+ }
+ 
+ func canMoveOrCopyTo(src, dst *fs.URI, isCopy bool) bool {
++	isMyOrAdmin := func(t constants.FileSystemType) bool {
++		return t == constants.FileSystemMy || t == constants.FileSystemAdmin
++	}
+ 	if isCopy {
+-		if src.FileSystem() == dst.FileSystem() && src.FileSystem() == constants.FileSystemMy {
++		if isMyOrAdmin(src.FileSystem()) && isMyOrAdmin(dst.FileSystem()) {
+ 			return true
+ 		}
+ 		if src.FileSystem() == constants.FileSystemShare && dst.FileSystem() == constants.FileSystemShare && src.ID("") == dst.ID("") {
+@@ -885,6 +890,8 @@ func canMoveOrCopyTo(src, dst *fs.URI, isCopy bool) bool {
+ 		switch src.FileSystem() {
+ 		case constants.FileSystemMy:
+ 			return dst.FileSystem() == constants.FileSystemMy || dst.FileSystem() == constants.FileSystemTrash
++		case constants.FileSystemAdmin:
++			return dst.FileSystem() == constants.FileSystemAdmin && src.ID("") == dst.ID("")
+ 		case constants.FileSystemTrash:
+ 			return dst.FileSystem() == constants.FileSystemMy
+ 		case constants.FileSystemShare:
+diff --git a/pkg/filemanager/fs/dbfs/manage.go b/pkg/filemanager/fs/dbfs/manage.go
+index 815aa9b..7dca23c 100644
+--- a/pkg/filemanager/fs/dbfs/manage.go
++++ b/pkg/filemanager/fs/dbfs/manage.go
+@@ -57,7 +57,9 @@ func (f *DBFS) Create(ctx context.Context, path *fs.URI, fileType types.FileType
+ 			WithError(fmt.Errorf("object with the same name but different type %v already exist", ancestor.Type()))
+ 	}
+ 
+-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		if !an.HasPermission(types.FilePermissionCreate) {
+ 			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission"))
+ 		}
+@@ -169,7 +171,9 @@ func (f *DBFS) Rename(ctx context.Context, path *fs.URI, newName string) (fs.Fil
+ 	}
+ 	oldName := target.Name()
+ 
+-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		if !an.HasPermission(types.FilePermissionUpdate) {
+ 			return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no rename permission"))
+ 		}
+@@ -280,7 +284,9 @@ func (f *DBFS) SoftDelete(ctx context.Context, path ...*fs.URI) error {
+ 		}
+ 
+ 		fileCtx := ctx
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			fileCtx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionDelete) {
+ 				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
+ 				continue
+@@ -382,7 +388,9 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
+ 		}
+ 
+ 		fileCtx := ctx
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			fileCtx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionDelete) {
+ 				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
+ 				continue
+@@ -453,7 +461,9 @@ func (f *DBFS) VersionControl(ctx context.Context, path *fs.URI, versionId int,
+ 		return nil, fmt.Errorf("failed to get target file: %w", err)
+ 	}
+ 
+-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		perm := types.FilePermissionUpdate
+ 		if delete {
+ 			perm = types.FilePermissionDelete
+@@ -582,7 +592,9 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
+ 	}
+ 
+ 	dstCtx := ctx
+-	if an, ok := dstNavigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(dstNavigator) {
++		dstCtx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := dstNavigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		if !an.HasPermission(types.FilePermissionCreate) {
+ 			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission in destination"))
+ 		}
+@@ -626,7 +638,9 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
+ 		}
+ 
+ 		fileCtx := ctx
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			fileCtx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			perm := types.FilePermissionDelete
+ 			if isCopy {
+ 				perm = types.FilePermissionRead
+@@ -795,21 +809,25 @@ func (f *DBFS) TraverseFile(ctx context.Context, fileID int) (fs.File, error) {
+ 	}
+ 
+ 	rootUri := newMyUri()
++	userRootUri := rootUri
+ 	if fileModel.OwnerID != f.user.ID {
+-		rootUri = newMyIDUri(hashid.EncodeUserID(f.hasher, fileModel.OwnerID))
++		uid := hashid.EncodeUserID(f.hasher, fileModel.OwnerID)
++		rootUri = newMyIDUri(uid)
++		userRootUri = newAdminIDUri(uid)
+ 	}
+ 
+ 	if root.Name() != inventory.RootFolderName {
+ 		rootUri = newTrashUri(root.Name())
++		userRootUri = rootUri
+ 	}
+ 
+-	navigator, err := f.getNavigator(ctx, rootUri)
++	navigator, err := f.getNavigator(ctx, userRootUri)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to get navigator for root file: %w", err)
+ 	}
+ 
+ 	root.Path[pathIndexRoot] = rootUri
+-	root.Path[pathIndexUser] = rootUri
++	root.Path[pathIndexUser] = userRootUri
+ 	file.CapabilitiesBs = navigator.Capabilities(false).Capability
+ 
+ 	return file, nil
+diff --git a/pkg/filemanager/fs/dbfs/my_navigator.go b/pkg/filemanager/fs/dbfs/my_navigator.go
+index 666293e..45ade0f 100644
+--- a/pkg/filemanager/fs/dbfs/my_navigator.go
++++ b/pkg/filemanager/fs/dbfs/my_navigator.go
+@@ -18,6 +18,20 @@ import (
+ 
+ var myNavigatorCapability = &boolset.BooleanSet{}
+ 
++// NewAdminMyNavigator creates an administrator navigator for accessing any user's
++// "my" file system with full privileges via the "@admin" file system scheme.
++func NewAdminMyNavigator(u *ent.User, fileClient inventory.FileClient, userClient inventory.UserClient, l logging.Logger,
++	config *setting.DBFS, hasher hashid.Encoder) Navigator {
++	n := NewMyNavigator(u, fileClient, userClient, l, config, hasher).(*myNavigator)
++	n.adminMode = true
++	return n
++}
++
++func isAdminNavigator(n Navigator) bool {
++	mn, ok := n.(*myNavigator)
++	return ok && mn.adminMode
++}
++
+ // NewMyNavigator creates a navigator for user's "my" file system.
+ func NewMyNavigator(u *ent.User, fileClient inventory.FileClient, userClient inventory.UserClient, l logging.Logger,
+ 	config *setting.DBFS, hasher hashid.Encoder) Navigator {
+@@ -43,32 +57,17 @@ type myNavigator struct {
+ 	root           *File
+ 	disableRecycle bool
+ 	persist        func()
+-	// readOnly is true when an administrator is browsing another user's files.
+-	readOnly bool
+-	// crossUserACL is true when a non-admin user accesses another user's files via File.Props.Permissions.
++	// adminMode is true when an administrator accesses a user's files via "@admin".
++	adminMode bool
++	// crossUserACL is true when accessing another user's files via "@my" with File.Props.Permissions.
+ 	crossUserACL    bool
+ 	evaluatedPerm   string
+ 	evaluatedPermBs *boolset.BooleanSet
+ }
+ 
+-// myNavigatorReadOnlyCapability is the capability set exposed to administrators
+-// browsing other users' files: browsing, previewing and downloading only.
+-var myNavigatorReadOnlyCapability = func() *boolset.BooleanSet {
+-	bs := &boolset.BooleanSet{}
+-	boolset.Sets(map[NavigatorCapability]bool{
+-		NavigatorCapabilityDownloadFile:  true,
+-		NavigatorCapabilityListChildren:  true,
+-		NavigatorCapabilityGenerateThumb: true,
+-		NavigatorCapabilityLockFile:      true,
+-		NavigatorCapabilityInfo:          true,
+-		NavigatorCapabilityEnterFolder:   true,
+-	}, bs)
+-	return bs
+-}()
+-
+ func (n *myNavigator) capability() *boolset.BooleanSet {
+-	if n.readOnly {
+-		return myNavigatorReadOnlyCapability
++	if n.adminMode {
++		return myNavigatorCapability
+ 	}
+ 	if n.crossUserACL {
+ 		if n.evaluatedPerm == "" {
+@@ -141,19 +140,18 @@ func (n *myNavigator) PersistState(kv cache.Driver, key string) {
+ func (n *myNavigator) RestoreState(s State) error {
+ 	n.disableRecycle = true
+ 	if state, ok := s.(*File); ok {
++		isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++		if n.adminMode {
++			if !isAdmin {
++				return ErrPermissionDenied
++			}
++			n.crossUserACL = false
++		} else if state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID {
++			n.crossUserACL = true
++		}
+ 		n.root = state
+ 		n.evaluatedPerm = ""
+ 		n.evaluatedPermBs = nil
+-		if state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID {
+-			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+-			if isAdmin {
+-				n.readOnly = true
+-				n.crossUserACL = false
+-			} else {
+-				n.readOnly = false
+-				n.crossUserACL = true
+-			}
+-		}
+ 		return nil
+ 	}
+ 
+@@ -161,6 +159,11 @@ func (n *myNavigator) RestoreState(s State) error {
+ }
+ 
+ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
++	isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++	if n.adminMode && !isAdmin {
++		return nil, ErrPermissionDenied
++	}
++
+ 	if n.root == nil {
+ 		// Anonymous user does not have a root folder.
+ 		if inventory.IsAnonymousUser(n.user) {
+@@ -171,17 +174,11 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
+ 		if err != nil {
+ 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("invalid user id"))
+ 		}
+-		isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+-		if fsUid != n.user.ID {
+-			if isAdmin {
+-				// Administrators browse other users' files read-only.
+-				n.readOnly = true
+-				n.crossUserACL = false
+-			} else {
+-				// Non-admin users may access another user's files only via explicit File.Props.Permissions.
+-				n.readOnly = false
+-				n.crossUserACL = true
+-			}
++		if n.adminMode {
++			n.crossUserACL = false
++		} else if fsUid != n.user.ID {
++			// Access to another user's files via "@my" strictly follows explicit File.Props.Permissions.
++			n.crossUserACL = true
+ 		}
+ 
+ 		ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
+@@ -190,7 +187,7 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
+ 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("user not found: %w", err))
+ 		}
+ 
+-		if targetUser.Status != user.StatusActive && !isAdmin {
++		if targetUser.Status != user.StatusActive && !n.adminMode {
+ 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("inactive user"))
+ 		}
+ 
+@@ -202,7 +199,12 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
+ 
+ 		n.root = newFile(nil, rootFile)
+ 		rootPath := path.Root()
+-		n.root.Path[pathIndexRoot], n.root.Path[pathIndexUser] = rootPath, rootPath
++		if n.adminMode {
++			n.root.Path[pathIndexRoot] = newMyIDUri(hashid.EncodeUserID(n.hasher, targetUser.ID))
++			n.root.Path[pathIndexUser] = rootPath
++		} else {
++			n.root.Path[pathIndexRoot], n.root.Path[pathIndexUser] = rootPath, rootPath
++		}
+ 		n.root.OwnerModel = targetUser
+ 		n.root.disableView = fsUid != n.user.ID
+ 		n.root.IsUserRoot = true
+diff --git a/pkg/filemanager/fs/dbfs/navigator.go b/pkg/filemanager/fs/dbfs/navigator.go
+index 5bcaa59..3255eb6 100644
+--- a/pkg/filemanager/fs/dbfs/navigator.go
++++ b/pkg/filemanager/fs/dbfs/navigator.go
+@@ -601,6 +601,11 @@ func newMyIDUri(uid string) *fs.URI {
+ 	return res
+ }
+ 
++func newAdminIDUri(uid string) *fs.URI {
++	res, _ := fs.NewUriFromString(fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, uid, constants.FileSystemAdmin))
++	return res
++}
++
+ func newTrashUri(name string) *fs.URI {
+ 	res, _ := fs.NewUriFromString(fmt.Sprintf("%s://%s", constants.CloudreveScheme, constants.FileSystemTrash))
+ 	return res.Join(name)
+diff --git a/pkg/filemanager/fs/dbfs/props.go b/pkg/filemanager/fs/dbfs/props.go
+index 0474c63..ce99074 100644
+--- a/pkg/filemanager/fs/dbfs/props.go
++++ b/pkg/filemanager/fs/dbfs/props.go
+@@ -23,7 +23,9 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
+ 		return fmt.Errorf("failed to get target file: %w", err)
+ 	}
+ 
+-	if props.Permissions == nil {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if props.Permissions == nil {
+ 		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionUpdate) {
+ 				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
+@@ -32,8 +34,7 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
+ 		}
+ 	}
+ 
+-	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok &&
+-		target.OwnerID() != f.user.ID && !f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
++	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
+ 		return fs.ErrOwnerOnly.WithError(fmt.Errorf("only file owner can modify file props"))
+ 	}
+ 
+@@ -90,7 +91,9 @@ func (f *DBFS) PatchMetadata(ctx context.Context, path []*fs.URI, metas ...fs.Me
+ 		}
+ 
+ 		fileCtx := ctx
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			fileCtx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionUpdate) {
+ 				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
+ 			}
+diff --git a/pkg/filemanager/fs/dbfs/sharewithme_test.go b/pkg/filemanager/fs/dbfs/sharewithme_test.go
+index a0ce47d..4fc262f 100644
+--- a/pkg/filemanager/fs/dbfs/sharewithme_test.go
++++ b/pkg/filemanager/fs/dbfs/sharewithme_test.go
+@@ -523,7 +523,7 @@ func TestMyNavigator_CrossUserFileACL(t *testing.T) {
+ 	err = aliceFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab/final.txt", bobHashID)))
+ 	require.NoError(t, err)
+ 
+-	// 6. Admin browsing Bob's files stays read-only (does not pick up collaborator write capabilities).
++	// 6. Least privilege on "@my" vs explicit elevation on "@admin".
+ 	adminPerms := &boolset.BooleanSet{}
+ 	boolset.Set(types.GroupPermissionIsAdmin, true, adminPerms)
+ 	adminGroup, err := client.Group.Create().SetName("admins").SetPermissions(adminPerms).SetStoragePoliciesID(policy.ID).Save(ctx)
+@@ -531,11 +531,93 @@ func TestMyNavigator_CrossUserFileACL(t *testing.T) {
+ 	adminUser, err := client.User.Create().SetEmail("admin@example.com").SetNick("admin").SetStatus(user.StatusActive).SetGroupID(adminGroup.ID).Save(ctx)
+ 	require.NoError(t, err)
+ 	adminUser.Edges.Group = adminGroup
++	adminHashID := hashid.EncodeUserID(encoder, adminUser.ID)
+ 
++	// 6a. Non-admin Alice is denied access to "@admin".
++	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin", bobHashID)))
++	require.ErrorIs(t, err, ErrPermissionDenied)
++
++	// 6b. Admin accessing unshared "cloudreve://<bob>@my" is denied (least privilege on @my).
+ 	adminFS := newDBFS(adminUser)
+ 	defer adminFS.Recycle()
+-	_, adminList, err := adminFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
++	_, err = adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
++	require.ErrorIs(t, err, ErrPermissionDenied)
++	_, err = adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Secret/secret.txt", bobHashID)))
++	require.ErrorIs(t, err, ErrPermissionDenied)
++
++	// 6c. When Bob explicitly grants Admin collaborator ACL, Admin gets those ACL write permissions under "@my" (not stuck read-only).
++	_, err = client.File.Create().
++		SetName("AdminCollab").SetOwnerID(bob.ID).SetParent(bobRoot).SetType(int(types.FileTypeFolder)).
++		SetProps(&types.FileProps{Permissions: &types.PermissionSettingReq{
++			UserExplicit: map[string]string{adminHashID: fullCollabPerm},
++		}}).
++		Save(ctx)
++	require.NoError(t, err)
++
++	adminCollabFile, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/AdminCollab/note.txt", bobHashID)), types.FileTypeFile)
++	require.NoError(t, err)
++	require.Equal(t, bob.ID, adminCollabFile.OwnerID())
++	require.Equal(t, fmt.Sprintf("cloudreve://%s@my/AdminCollab/note.txt", bobHashID), adminCollabFile.Uri(false).String())
++
++	// 6d. Admin accessing "cloudreve://<bob>@admin" has full capabilities and can create, rename, move, patch Permissions, and soft-delete.
++	_, adminList, err := adminFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin", bobHashID)))
++	require.NoError(t, err)
++	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityCreateFile)))
++	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityRenameFile)))
++	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityDeleteFile)))
++	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityModifyProps)))
++	require.Equal(t, fmt.Sprintf("cloudreve://%s@admin/", bobHashID), adminList.Parent.Uri(false).String())
++	require.Equal(t, fmt.Sprintf("cloudreve://%s@my", bobHashID), adminList.Parent.Uri(true).String())
++
++	adminManagedFolder, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged", bobHashID)), types.FileTypeFolder)
++	require.NoError(t, err)
++	require.Equal(t, bob.ID, adminManagedFolder.OwnerID())
++
++	adminManagedFile, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/raw.txt", bobHashID)), types.FileTypeFile)
++	require.NoError(t, err)
++	require.Equal(t, bob.ID, adminManagedFile.OwnerID())
++
++	_, _, err = adminFS.Rename(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/raw.txt", bobHashID)), "renamed.txt")
++	require.NoError(t, err)
++
++	_, err = adminFS.MoveOrCopy(
++		ctx,
++		[]*fs.URI{mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/renamed.txt", bobHashID))},
++		mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret", bobHashID)),
++		false,
++	)
++	require.NoError(t, err)
++
++	err = adminFS.PatchProps(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged", bobHashID)), &types.FileProps{
++		Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
++	}, false)
++	require.NoError(t, err)
++
++	// SoftDelete in @admin records canonical cloudreve://<bob>@my/... restore URI so Bob can restore normally.
++	err = adminFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret/renamed.txt", bobHashID)))
++	require.NoError(t, err)
++	softDeletedFile, err := adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret/renamed.txt", bobHashID)))
++	require.Error(t, err)
++	require.Nil(t, softDeletedFile)
++
++	bobFS := newDBFS(bob)
++	defer bobFS.Recycle()
++	_, trashList, err := bobFS.List(ctx, mustURI("cloudreve://trash"), WithFilePublicMetadata())
++	require.NoError(t, err)
++	var foundRestoreURI string
++	for _, tf := range trashList.Files {
++		if v, ok := tf.Metadata()[MetadataRestoreUri]; ok && v == fmt.Sprintf("cloudreve://%s@my/Secret/renamed.txt", bobHashID) {
++			foundRestoreURI = v
++		}
++	}
++	require.Equal(t, fmt.Sprintf("cloudreve://%s@my/Secret/renamed.txt", bobHashID), foundRestoreURI)
++
++	// Capacity checks target owner's used storage rather than requester's storage.
++	bobWithGroup, err := userClient.GetByID(context.WithValue(ctx, inventory.LoadUserGroup{}, true), bob.ID)
++	require.NoError(t, err)
++	bobWithGroup.Storage = 1234
++	adminUser.Storage = 9999
++	capInfo, err := adminFS.Capacity(ctx, bobWithGroup)
+ 	require.NoError(t, err)
+-	require.False(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityCreateFile)))
+-	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityListChildren)))
++	require.EqualValues(t, 1234, capInfo.Used)
+ }
+diff --git a/pkg/filemanager/fs/dbfs/upload.go b/pkg/filemanager/fs/dbfs/upload.go
+index 426e84b..1804940 100644
+--- a/pkg/filemanager/fs/dbfs/upload.go
++++ b/pkg/filemanager/fs/dbfs/upload.go
+@@ -33,7 +33,9 @@ func (f *DBFS) PreValidateUpload(ctx context.Context, dst *fs.URI, files ...fs.P
+ 		return fmt.Errorf("destination is not a folder")
+ 	}
+ 
+-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
+ 			return fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+ 		}
+@@ -114,7 +116,9 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
+ 		return nil, fs.ErrPathNotExist
+ 	}
+ 
+-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++	if isAdminNavigator(navigator) {
++		ctx = WithBypassOwnerCheck(ctx)
++	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 		perm := types.FilePermissionCreate
+ 		if fileExisted {
+ 			perm = types.FilePermissionUpdate
+@@ -185,9 +189,9 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
+ 		(req.Props.EntityType != nil && *req.Props.EntityType == types.EntityTypeThumbnail) &&
+ 		req.ImportFrom == nil
+ 	if req.Props.SavePath == "" || isThumbnailAndPolicyNotAvailable {
+-		req.Props.SavePath = generateSavePath(policy, req, f.user)
++		req.Props.SavePath = generateSavePath(policy, req, owner)
+ 		if isThumbnailAndPolicyNotAvailable {
+-			req.Props.SavePath = path.Clean(util.ReplaceMagicVar(f.settingClient.ThumbEntitySuffix(ctx), fs.Separator, true, true, time.Now(), f.user.ID, req.Props.Uri.Name(), req.Props.Uri.Path(), req.Props.SavePath))
++			req.Props.SavePath = path.Clean(util.ReplaceMagicVar(f.settingClient.ThumbEntitySuffix(ctx), fs.Separator, true, true, time.Now(), owner.ID, req.Props.Uri.Name(), req.Props.Uri.Path(), req.Props.SavePath))
+ 		}
+ 	}
+ 
+@@ -303,7 +307,9 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
+ 		if _, err := f.getFileByPath(ctx, navigator, session.Props.Uri); err != nil {
+ 			return nil, fmt.Errorf("failed to get placeholder file: %w", err)
+ 		}
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			getCtx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
+ 				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+ 			}
+@@ -425,7 +431,9 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID
+ 		if _, err := f.getFileByPath(ctx, navigator, path); err != nil && !ent.IsNotFound(err) {
+ 			return nil, nil, fmt.Errorf("failed to get placeholder file: %w", err)
+ 		}
+-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
++		if isAdminNavigator(navigator) {
++			ctx = WithBypassOwnerCheck(ctx)
++		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+ 			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) && !an.HasPermission(types.FilePermissionDelete) {
+ 				return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+ 			}
+diff --git a/pkg/filemanager/manager/entity.go b/pkg/filemanager/manager/entity.go
+index 27ce410..0aed837 100644
+--- a/pkg/filemanager/manager/entity.go
++++ b/pkg/filemanager/manager/entity.go
+@@ -7,6 +7,7 @@ import (
+ 	"fmt"
+ 	"time"
+ 
++	"github.com/cloudreve/Cloudreve/v4/application/constants"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/cluster/routes"
+@@ -75,7 +76,7 @@ func (m *manager) GetDirectLink(ctx context.Context, urls ...*fs.URI) ([]DirectL
+ 			continue
+ 		}
+ 
+-		if file.OwnerID() != m.user.ID && !m.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
++		if file.OwnerID() != m.user.ID && !(url.FileSystem() == constants.FileSystemAdmin && m.user.Edges.Group != nil && m.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))) {
+ 			ae.Add(url.String(), fs.ErrOwnerOnly)
+ 			continue
+ 		}
+diff --git a/pkg/filemanager/manager/operation.go b/pkg/filemanager/manager/operation.go
+index 7fc052f..83d4f40 100644
+--- a/pkg/filemanager/manager/operation.go
++++ b/pkg/filemanager/manager/operation.go
+@@ -321,8 +321,9 @@ func (l *manager) CreateOrUpdateShare(ctx context.Context, path *fs.URI, args *C
+ 		return nil, serializer.NewError(serializer.CodeNotFound, "src file not found", err)
+ 	}
+ 
+-	// Only file owner can share file
+-	if file.OwnerID() != l.user.ID {
++	// Only file owner (or admin in @admin context) can share file
++	isAdmin := l.user.Edges.Group != nil && l.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++	if file.OwnerID() != l.user.ID && !(path.FileSystem() == constants.FileSystemAdmin && isAdmin) {
+ 		return nil, serializer.NewError(serializer.CodeNoPermissionErr, "permission denied", nil)
+ 	}
+ 
+@@ -387,7 +388,7 @@ func (m *manager) TraverseFile(ctx context.Context, fileID int) (fs.File, error)
+ }
+ 
+ func (m *manager) PatchView(ctx context.Context, uri *fs.URI, view *types.ExplorerView) error {
+-	if uri.PathTrimmed() == "" && uri.FileSystem() != constants.FileSystemMy && uri.FileSystem() != constants.FileSystemShare {
++	if uri.PathTrimmed() == "" && uri.FileSystem() != constants.FileSystemMy && uri.FileSystem() != constants.FileSystemAdmin && uri.FileSystem() != constants.FileSystemShare {
+ 		if m.user.Settings.FsViewMap == nil {
+ 			m.user.Settings.FsViewMap = make(map[string]types.ExplorerView)
+ 		}
+diff --git a/service/explorer/file.go b/service/explorer/file.go
+index 1c9532a..ab5276a 100644
+--- a/service/explorer/file.go
++++ b/service/explorer/file.go
+@@ -8,6 +8,7 @@ import (
+ 	"strconv"
+ 	"time"
+ 
++	"github.com/cloudreve/Cloudreve/v4/application/constants"
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory"
+@@ -864,7 +865,7 @@ func (s *MountPolicyService) Mount(c *gin.Context) ([]*StoragePolicy, error) {
+ 	}
+ 
+ 	isAdmin := user != nil && user.Edges.Group != nil && user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+-	if user == nil || (f.OwnerID() != user.ID && !isAdmin) {
++	if user == nil || (f.OwnerID() != user.ID && !(uri.FileSystem() == constants.FileSystemAdmin && isAdmin)) {
+ 		return nil, fs.ErrOwnerOnly
+ 	}
+ 
+diff --git a/service/explorer/response.go b/service/explorer/response.go
+index fc034d8..7c07392 100644
+--- a/service/explorer/response.go
++++ b/service/explorer/response.go
+@@ -8,6 +8,7 @@ import (
+ 	"net/url"
+ 	"time"
+ 
++	"github.com/cloudreve/Cloudreve/v4/application/constants"
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory"
+@@ -423,6 +424,11 @@ func BuildListResponse(ctx context.Context, u *ent.User, parent fs.File, res *fs
+ 	return r
+ }
+ 
++func isAdminFileContext(u *ent.User, f fs.File) bool {
++	return f != nil && f.Uri(false) != nil && f.Uri(false).FileSystem() == constants.FileSystemAdmin &&
++		u != nil && u.Edges.Group != nil && u.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++}
++
+ func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashid.Encoder, cap *boolset.BooleanSet) *FileResponse {
+ 	var owner *ent.User
+ 	if f != nil {
+@@ -445,7 +451,7 @@ func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashi
+ 		Path:          f.Uri(false).String(),
+ 		Shared:        f.Shared(),
+ 		Capability:    cap,
+-		Owned:         owner == nil || owner.ID == u.ID,
++		Owned:         owner == nil || owner.ID == u.ID || isAdminFileContext(u, f),
+ 		FolderSummary: f.FolderSummary(),
+ 		ExtendedInfo:  BuildExtendedInfo(ctx, u, f, hasher),
+ 		PrimaryEntity: hashid.EncodeEntityID(hasher, f.PrimaryEntityID()),
+@@ -474,7 +480,7 @@ func BuildExtendedInfo(ctx context.Context, u *ent.User, f fs.File, hasher hashi
+ 		}),
+ 	}
+ 
+-	if u.ID == f.OwnerID() || (u.Edges.Group != nil && u.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))) {
++	if u.ID == f.OwnerID() || isAdminFileContext(u, f) {
+ 		// Only owner/admin can see the shares settings.
+ 		ext.Shares = lo.Map(extendedInfo.Shares, func(s *ent.Share, index int) Share {
+ 			return *BuildShare(ctx, s, base, hasher, u, u, f.DisplayName(), f.Type(), true, false)
+diff --git a/service/explorer/viewer.go b/service/explorer/viewer.go
+index 7454502..a17d895 100644
+--- a/service/explorer/viewer.go
++++ b/service/explorer/viewer.go
+@@ -352,7 +352,10 @@ func (service *WopiService) FileInfo(c *gin.Context) (*WopiFileInfo, error) {
+ 		return nil, serializer.NewError(serializer.CodeNotFound, "version not found", nil)
+ 	}
+ 
+-	canEdit := file.PrimaryEntityID() == targetEntity.ID() && file.OwnerID() == user.ID && uri.FileSystem() == constants.FileSystemMy
++	isAdmin := user.Edges.Group != nil && user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++	canEdit := file.PrimaryEntityID() == targetEntity.ID() &&
++		((file.OwnerID() == user.ID && uri.FileSystem() == constants.FileSystemMy) ||
++			(uri.FileSystem() == constants.FileSystemAdmin && isAdmin))
+ 	cantPutRelative := !canEdit
+ 	siteUrl := settings.SiteURL(c)
+ 	info := &WopiFileInfo{
+-- 
+2.51.2.windows.1
+
