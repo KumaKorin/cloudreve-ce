@@ -360,9 +360,13 @@ func (b *baseNavigator) walk(ctx context.Context, levelFiles []*File, limit, dep
 
 			leftCredit -= len(res.Files)
 
-			levelFiles = append(levelFiles, lo.Map(res.Files, func(model *ent.File, index int) *File {
+			levelFiles = append(levelFiles, lo.FilterMap(res.Files, func(model *ent.File, index int) (*File, bool) {
 				p := parents[model.FileChildren]
-				return newFile(p, model)
+				f := newFile(p, model)
+				if b.listFilter != nil {
+					return b.listFilter(ctx, f)
+				}
+				return f, true
 			})...)
 
 			// All files listed

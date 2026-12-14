@@ -3,6 +3,7 @@ package dbfs
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -17,8 +18,14 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
+	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/eventhub"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/lock"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
+	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
+	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/pkg/setting"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +39,22 @@ func (s *stubSharedWithMeSettings) SharedWithMeMode(context.Context) setting.Sha
 	return s.mode
 }
 
+func (s *stubSharedWithMeSettings) DBFS(context.Context) *setting.DBFS {
+	return &setting.DBFS{MaxPageSize: 100}
+}
+
+func (s *stubSharedWithMeSettings) MaxBatchedFile(context.Context) int {
+	return 100
+}
+
+func (s *stubSharedWithMeSettings) EventHubMaxOfflineDuration(context.Context) time.Duration {
+	return time.Hour
+}
+
+func (s *stubSharedWithMeSettings) EventHubDebounceDelay(context.Context) time.Duration {
+	return time.Hour
+}
+
 func permBoolStr(flags ...types.FilePermission) string {
 	bs := &boolset.BooleanSet{0}
 	for _, f := range flags {
@@ -42,9 +65,9 @@ func permBoolStr(flags ...types.FilePermission) string {
 }
 
 func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
-	*ent.Client, inventory.FileClient, inventory.ShareClient, hashid.Encoder,
+	*ent.Client, inventory.FileClient, inventory.ShareClient, inventory.UserClient, inventory.StoragePolicyClient, hashid.Encoder,
 	*ent.Group, *ent.Group, *ent.User, *ent.User, *ent.User,
-	*ent.File, *ent.File, *stubSharedWithMeSettings,
+	*ent.File, *ent.File, *stubSharedWithMeSettings, *ent.StoragePolicy,
 ) {
 	t.Helper()
 
@@ -60,12 +83,21 @@ func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
 	encoder, err := hashid.New("test-salt")
 	require.NoError(t, err)
 
+	policy, err := client.StoragePolicy.Create().
+		SetName("local").
+		SetType(string(types.PolicyTypeLocal)).
+		SetDirNameRule("uploads").
+		SetFileNameRule("{originname}").
+		SetSettings(&types.PolicySetting{}).
+		Save(ctx)
+	require.NoError(t, err)
+
 	groupPerms := &boolset.BooleanSet{}
 	boolset.Set(types.GroupPermissionShareDownload, true, groupPerms)
 
-	groupA, err := client.Group.Create().SetName("groupA").SetPermissions(groupPerms).Save(ctx)
+	groupA, err := client.Group.Create().SetName("groupA").SetPermissions(groupPerms).SetStoragePoliciesID(policy.ID).Save(ctx)
 	require.NoError(t, err)
-	groupB, err := client.Group.Create().SetName("groupB").SetPermissions(groupPerms).Save(ctx)
+	groupB, err := client.Group.Create().SetName("groupB").SetPermissions(groupPerms).SetStoragePoliciesID(policy.ID).Save(ctx)
 	require.NoError(t, err)
 
 	bob, err := client.User.Create().
@@ -99,6 +131,7 @@ func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
 		SetName(inventory.RootFolderName).
 		SetOwnerID(bob.ID).
 		SetType(int(types.FileTypeFolder)).
+		SetStoragePoliciesID(policy.ID).
 		Save(ctx)
 	require.NoError(t, err)
 
@@ -113,6 +146,7 @@ func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
 		SetName(inventory.RootFolderName).
 		SetOwnerID(alice.ID).
 		SetType(int(types.FileTypeFolder)).
+		SetStoragePoliciesID(policy.ID).
 		Save(ctx)
 	require.NoError(t, err)
 
@@ -120,19 +154,23 @@ func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
 		SetName(inventory.RootFolderName).
 		SetOwnerID(charlie.ID).
 		SetType(int(types.FileTypeFolder)).
+		SetStoragePoliciesID(policy.ID).
 		Save(ctx)
 	require.NoError(t, err)
 
+	memo := cache.NewMemoStore("", logging.NewConsoleLogger(logging.LevelError))
 	fileClient := inventory.NewFileClient(client, conf.SQLiteDB, encoder)
 	shareClient := inventory.NewShareClient(client, conf.SQLiteDB, encoder)
+	userClient := inventory.NewUserClient(client)
+	policyClient := inventory.NewStoragePolicyClient(client, memo)
 	settings := &stubSharedWithMeSettings{mode: mode}
 
-	return client, fileClient, shareClient, encoder, groupA, groupB, bob, alice, charlie, bobRoot, bobTrash, settings
+	return client, fileClient, shareClient, userClient, policyClient, encoder, groupA, groupB, bob, alice, charlie, bobRoot, bobTrash, settings, policy
 }
 
 func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
 	ctx := context.Background()
-	client, fileClient, shareClient, encoder, _, groupB, bob, alice, charlie, bobRoot, bobTrash, settings :=
+	client, fileClient, shareClient, _, _, encoder, _, groupB, bob, alice, charlie, bobRoot, bobTrash, settings, _ :=
 		setupSharedWithMeFixture(t, setting.SharedWithMeModeACL)
 
 	noPerm := permBoolStr()
@@ -141,94 +179,88 @@ func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
 	bobHashID := hashid.EncodeUserID(encoder, bob.ID)
 	groupBHashID := hashid.EncodeGroupID(encoder, groupB.ID)
 
-	createFolder := func(parent *ent.File, name string) *ent.File {
-		f, err := client.File.Create().
+	createFolder := func(parent *ent.File, name string, perms *types.PermissionSettingReq) *ent.File {
+		q := client.File.Create().
 			SetName(name).
 			SetOwnerID(bob.ID).
 			SetParent(parent).
-			SetType(int(types.FileTypeFolder)).
-			Save(ctx)
+			SetType(int(types.FileTypeFolder))
+		if perms != nil {
+			q.SetProps(&types.FileProps{Permissions: perms})
+		}
+		f, err := q.Save(ctx)
 		require.NoError(t, err)
 		return f
 	}
-	createFile := func(parent *ent.File, name string) *ent.File {
-		f, err := client.File.Create().
+	createFile := func(parent *ent.File, name string, perms *types.PermissionSettingReq) *ent.File {
+		q := client.File.Create().
 			SetName(name).
 			SetOwnerID(bob.ID).
 			SetParent(parent).
 			SetType(int(types.FileTypeFile)).
-			SetSize(128).
-			Save(ctx)
+			SetSize(128)
+		if perms != nil {
+			q.SetProps(&types.FileProps{Permissions: perms})
+		}
+		f, err := q.Save(ctx)
 		require.NoError(t, err)
 		return f
 	}
-	createShare := func(target *ent.File, password string, expires *time.Time, perms *types.PermissionSettingReq) *ent.Share {
-		q := client.Share.Create().
-			SetUserID(bob.ID).
-			SetFileID(target.ID).
-			SetProps(&types.ShareProps{Permissions: perms})
-		if password != "" {
-			q.SetPassword(password)
-		}
-		if expires != nil {
-			q.SetExpires(*expires)
-		}
-		s, err := q.Save(ctx)
-		require.NoError(t, err)
-		return s
-	}
 
-	explicitFolder := createFolder(bobRoot, "explicitFolder")
-	sExplicitFolder := createShare(explicitFolder, "", nil, &types.PermissionSettingReq{
+	explicitFolder := createFolder(bobRoot, "explicitFolder", &types.PermissionSettingReq{
 		UserExplicit: map[string]string{aliceHashID: readListPerm},
 		Everyone:     noPerm,
 		Anonymous:    noPerm,
 	})
 
-	explicitFile := createFile(bobRoot, "explicitFile.txt")
-	sExplicitFile := createShare(explicitFile, "", nil, &types.PermissionSettingReq{
+	createFile(explicitFolder, "explicitFile.txt", &types.PermissionSettingReq{
 		UserExplicit: map[string]string{aliceHashID: readListPerm},
 		Everyone:     noPerm,
 		Anonymous:    noPerm,
 	})
 
-	groupFolder := createFolder(bobRoot, "groupFolder")
-	createShare(groupFolder, "", nil, &types.PermissionSettingReq{
+	// Explicit user deny must override group allow.
+	createFolder(bobRoot, "groupFolder", &types.PermissionSettingReq{
+		UserExplicit:  map[string]string{aliceHashID: noPerm},
 		GroupExplicit: map[string]string{groupBHashID: readListPerm},
 		Everyone:      noPerm,
 		Anonymous:     noPerm,
 	})
 
-	sameGroupFile := createFile(bobRoot, "sameGroupFile.txt")
-	createShare(sameGroupFile, "", nil, &types.PermissionSettingReq{
+	// Explicit user deny on groupA explicit allow also hides from Alice.
+	createFile(bobRoot, "deniedToAlice.txt", &types.PermissionSettingReq{
+		UserExplicit: map[string]string{aliceHashID: noPerm},
+		SameGroup:    readListPerm,
+		Everyone:     noPerm,
+		Anonymous:    noPerm,
+	})
+
+	createFile(bobRoot, "sameGroupFile.txt", &types.PermissionSettingReq{
 		SameGroup: readListPerm,
 		Everyone:  noPerm,
 		Anonymous: noPerm,
 	})
 
-	publicFile := createFile(bobRoot, "publicFile.txt")
-	createShare(publicFile, "", nil, &types.PermissionSettingReq{
+	// Everyone-only file ACL MUST NOT appear in "Shared with me".
+	createFile(bobRoot, "everyoneOnly.txt", &types.PermissionSettingReq{
 		Everyone:  readListPerm,
 		Anonymous: noPerm,
 	})
 
-	privateFile := createFile(bobRoot, "privatePasswordFile.txt")
-	createShare(privateFile, "123456", nil, &types.PermissionSettingReq{
-		Everyone:  readListPerm,
-		Anonymous: readListPerm,
-	})
+	// Regular Share link (even with Everyone read+list) MUST NOT appear in File-ACL "Shared with me".
+	normalShared := createFile(bobRoot, "normalShare.txt", nil)
+	_, err := client.Share.Create().
+		SetUserID(bob.ID).
+		SetFileID(normalShared.ID).
+		SetProps(&types.ShareProps{
+			Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
+		}).
+		Save(ctx)
+	require.NoError(t, err)
 
-	past := time.Now().Add(-time.Hour)
-	expiredFile := createFile(bobRoot, "expiredFile.txt")
-	createShare(expiredFile, "", &past, &types.PermissionSettingReq{
-		Everyone:  readListPerm,
-		Anonymous: readListPerm,
-	})
-
-	trashedFile := createFile(bobTrash, "trashedFile.txt")
-	createShare(trashedFile, "", nil, &types.PermissionSettingReq{
-		Everyone:  readListPerm,
-		Anonymous: readListPerm,
+	// File inside trash with File.Props.Permissions MUST NOT appear.
+	createFile(bobTrash, "trashedFile.txt", &types.PermissionSettingReq{
+		UserExplicit: map[string]string{aliceHashID: readListPerm},
 	})
 
 	cfg := &setting.DBFS{MaxPageSize: 100}
@@ -239,7 +271,7 @@ func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
 		return res
 	}
 
-	// Alice sees explicitFolder, explicitFile.txt, sameGroupFile.txt, publicFile.txt
+	// Alice sees explicitFolder, explicitFile.txt, sameGroupFile.txt
 	aliceRes := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
 	aliceNames := make([]string, 0, len(aliceRes.Files))
 	byName := make(map[string]*File, len(aliceRes.Files))
@@ -247,34 +279,35 @@ func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
 		aliceNames = append(aliceNames, f.DisplayName())
 		byName[f.DisplayName()] = f
 	}
-	require.ElementsMatch(t, []string{"explicitFolder", "explicitFile.txt", "sameGroupFile.txt", "publicFile.txt"}, aliceNames)
-	require.Equal(t, 4, aliceRes.Pagination.TotalItems)
+	require.ElementsMatch(t, []string{"explicitFolder", "explicitFile.txt", "sameGroupFile.txt"}, aliceNames)
+	require.Equal(t, 3, aliceRes.Pagination.TotalItems)
 
-	// Verify metadata and ownership on folder & single file
+	// Verify target URIs point directly to owner's my://<bobHashID>/... and carry sys:shared_owner without sys:shared_redirect.
 	ef := byName["explicitFolder"]
 	require.NotNil(t, ef.Owner())
 	require.Equal(t, bob.ID, ef.Owner().ID)
 	require.Equal(t, bobHashID, ef.Metadata()[MetadataSharedOwner])
+	require.Empty(t, ef.Metadata()[MetadataSharedRedirect])
 	require.Equal(t,
-		fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, hashid.EncodeShareID(encoder, sExplicitFolder.ID), constants.FileSystemShare),
-		ef.Metadata()[MetadataSharedRedirect],
+		fmt.Sprintf("%s://%s@%s/explicitFolder", constants.CloudreveScheme, bobHashID, constants.FileSystemMy),
+		ef.Uri(false).String(),
 	)
 
 	esf := byName["explicitFile.txt"]
 	require.Equal(t,
-		fmt.Sprintf("%s://%s@%s/explicitFile.txt", constants.CloudreveScheme, hashid.EncodeShareID(encoder, sExplicitFile.ID), constants.FileSystemShare),
-		esf.Metadata()[MetadataSharedRedirect],
+		fmt.Sprintf("%s://%s@%s/explicitFolder/explicitFile.txt", constants.CloudreveScheme, bobHashID, constants.FileSystemMy),
+		esf.Uri(false).String(),
 	)
 
-	// Charlie sees groupFolder and publicFile.txt
+	// Charlie sees groupFolder only
 	charlieRes := listFor(charlie, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
 	charlieNames := make([]string, 0, len(charlieRes.Files))
 	for _, f := range charlieRes.Files {
 		charlieNames = append(charlieNames, f.DisplayName())
 	}
-	require.ElementsMatch(t, []string{"groupFolder", "publicFile.txt"}, charlieNames)
+	require.ElementsMatch(t, []string{"groupFolder"}, charlieNames)
 
-	// Bob (owner) sees none of his own shares
+	// Bob (owner) sees none of his own files
 	bobRes := listFor(bob, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
 	require.Empty(t, bobRes.Files)
 
@@ -289,31 +322,27 @@ func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
 	page0 := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{Page: 0, PageSize: 2}})
 	page1 := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{Page: 1, PageSize: 2}})
 	require.Len(t, page0.Files, 2)
-	require.Len(t, page1.Files, 2)
-	require.Equal(t, 4, page0.Pagination.TotalItems)
-	require.NotEqual(t, page0.Files[0].DisplayName(), page1.Files[0].DisplayName())
+	require.Len(t, page1.Files, 1)
+	require.Equal(t, 3, page0.Pagination.TotalItems)
 }
 
 func TestSharedWithMeNavigator_LinkMode(t *testing.T) {
 	ctx := context.Background()
-	client, fileClient, shareClient, encoder, _, _, bob, alice, _, bobRoot, _, settings :=
+	client, fileClient, shareClient, _, _, encoder, _, _, bob, alice, _, bobRoot, _, settings, _ :=
 		setupSharedWithMeFixture(t, setting.SharedWithMeModeLink)
 
 	readListPerm := permBoolStr(types.FilePermissionRead, types.FilePermissionList)
-	publicFile, err := client.File.Create().
-		SetName("publicFile.txt").
+	aliceHashID := hashid.EncodeUserID(encoder, alice.ID)
+	_, err := client.File.Create().
+		SetName("aclShared.txt").
 		SetOwnerID(bob.ID).
 		SetParent(bobRoot).
 		SetType(int(types.FileTypeFile)).
 		SetSize(64).
-		Save(ctx)
-	require.NoError(t, err)
-
-	_, err = client.Share.Create().
-		SetUserID(bob.ID).
-		SetFileID(publicFile.ID).
-		SetProps(&types.ShareProps{
-			Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
+		SetProps(&types.FileProps{
+			Permissions: &types.PermissionSettingReq{
+				UserExplicit: map[string]string{aliceHashID: readListPerm},
+			},
 		}).
 		Save(ctx)
 	require.NoError(t, err)
@@ -335,4 +364,178 @@ func TestSharedWithMeNavigator_LinkMode(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, res.Files, 1)
 	require.Equal(t, "savedShortcut.txt", res.Files[0].DisplayName())
+}
+
+func TestMyNavigator_CrossUserFileACL(t *testing.T) {
+	ctx := context.Background()
+	client, fileClient, shareClient, userClient, policyClient, encoder, _, _, bob, alice, charlie, bobRoot, _, settings, policy :=
+		setupSharedWithMeFixture(t, setting.SharedWithMeModeACL)
+
+	logger := logging.NewConsoleLogger(logging.LevelError)
+	hub := eventhub.NewEventHub(userClient, inventory.NewFsEventClient(client, conf.SQLiteDB), settings)
+	t.Cleanup(hub.Close)
+
+	newDBFS := func(u *ent.User) fs.FileSystem {
+		memo := cache.NewMemoStore("", logger)
+		stateKv := cache.NewMemoStore("", logger)
+		ls := lock.NewMemLS(encoder, logger)
+		return NewDatabaseFS(u, fileClient, shareClient, logger, ls, settings, policyClient, encoder, userClient, memo, stateKv, nil, nil, hub)
+	}
+
+	noPerm := permBoolStr()
+	readListPerm := permBoolStr(types.FilePermissionRead, types.FilePermissionList)
+	fullCollabPerm := permBoolStr(
+		types.FilePermissionRead,
+		types.FilePermissionList,
+		types.FilePermissionCreate,
+		types.FilePermissionUpdate,
+		types.FilePermissionDelete,
+	)
+	aliceHashID := hashid.EncodeUserID(encoder, alice.ID)
+	bobHashID := hashid.EncodeUserID(encoder, bob.ID)
+
+	// Bob creates:
+	// - /Secret/secret.txt (no ACL)
+	// - /Work/sub/doc.txt (UserExplicit[alice] = Read+List on /Work)
+	// - /Work/Private/hidden.txt (UserExplicit[alice] = noPerm on /Work/Private)
+	// - /Collab (UserExplicit[alice] = Read+List+Create+Update+Delete)
+	secretFolder, err := client.File.Create().
+		SetName("Secret").SetOwnerID(bob.ID).SetParent(bobRoot).SetType(int(types.FileTypeFolder)).Save(ctx)
+	require.NoError(t, err)
+	_, err = client.File.Create().
+		SetName("secret.txt").SetOwnerID(bob.ID).SetParent(secretFolder).SetType(int(types.FileTypeFile)).SetSize(10).Save(ctx)
+	require.NoError(t, err)
+
+	workFolder, err := client.File.Create().
+		SetName("Work").SetOwnerID(bob.ID).SetParent(bobRoot).SetType(int(types.FileTypeFolder)).
+		SetProps(&types.FileProps{Permissions: &types.PermissionSettingReq{
+			UserExplicit: map[string]string{aliceHashID: readListPerm},
+		}}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	workSub, err := client.File.Create().
+		SetName("sub").SetOwnerID(bob.ID).SetParent(workFolder).SetType(int(types.FileTypeFolder)).Save(ctx)
+	require.NoError(t, err)
+	_, err = client.File.Create().
+		SetName("doc.txt").SetOwnerID(bob.ID).SetParent(workSub).SetType(int(types.FileTypeFile)).SetSize(20).Save(ctx)
+	require.NoError(t, err)
+
+	workPrivate, err := client.File.Create().
+		SetName("Private").SetOwnerID(bob.ID).SetParent(workFolder).SetType(int(types.FileTypeFolder)).
+		SetProps(&types.FileProps{Permissions: &types.PermissionSettingReq{
+			UserExplicit: map[string]string{aliceHashID: noPerm},
+		}}).
+		Save(ctx)
+	require.NoError(t, err)
+	_, err = client.File.Create().
+		SetName("hidden.txt").SetOwnerID(bob.ID).SetParent(workPrivate).SetType(int(types.FileTypeFile)).SetSize(30).Save(ctx)
+	require.NoError(t, err)
+
+	_, err = client.File.Create().
+		SetName("Collab").SetOwnerID(bob.ID).SetParent(bobRoot).SetType(int(types.FileTypeFolder)).
+		SetProps(&types.FileProps{Permissions: &types.PermissionSettingReq{
+			UserExplicit: map[string]string{aliceHashID: fullCollabPerm},
+		}}).
+		Save(ctx)
+	require.NoError(t, err)
+
+	mustURI := func(raw string) *fs.URI {
+		u, err := fs.NewUriFromString(raw)
+		require.NoError(t, err)
+		return u
+	}
+
+	aliceFS := newDBFS(alice)
+	defer aliceFS.Recycle()
+
+	// 1. Unauthorized paths must fail with ErrPermissionDenied (even non-existent paths under unauthorized root).
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Secret/secret.txt", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/NoSuchFolder/nope.txt", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+
+	// 2. Charlie has no ACL on /Work.
+	charlieFS := newDBFS(charlie)
+	defer charlieFS.Recycle()
+	_, err = charlieFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+
+	// 3. Alice can list /Work, with Private filtered out and inherited /Work/sub/doc.txt accessible.
+	_, workList, err := aliceFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work", bobHashID)))
+	require.NoError(t, err)
+	require.Len(t, workList.Files, 1)
+	require.Equal(t, "sub", workList.Files[0].Name())
+
+	docFile, err := aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/sub/doc.txt", bobHashID)))
+	require.NoError(t, err)
+	require.Equal(t, "doc.txt", docFile.Name())
+
+	// Explicitly revoked subfolder and its descendants are denied.
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/Private", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/Private/hidden.txt", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+
+	// 4. Read-only Alice cannot create/rename/delete/modify permissions under /Work.
+	assertOwnerOnly := func(err error) {
+		require.Error(t, err)
+		var appErr serializer.AppError
+		if errors.As(err, &appErr) {
+			require.Equal(t, fs.ErrOwnerOnly.Code, appErr.Code)
+			return
+		}
+		require.ErrorContains(t, err, fs.ErrOwnerOnly.Msg)
+	}
+
+	_, err = aliceFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/sub/new.txt", bobHashID)), types.FileTypeFile)
+	assertOwnerOnly(err)
+	_, _, err = aliceFS.Rename(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/sub/doc.txt", bobHashID)), "doc2.txt")
+	assertOwnerOnly(err)
+	err = aliceFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Work/sub/doc.txt", bobHashID)))
+	require.Error(t, err)
+	var batchErr serializer.AppError
+	require.ErrorAs(t, err, &batchErr)
+	require.Equal(t, serializer.CodeBatchOperationNotFullyCompleted, batchErr.Code)
+	require.ErrorContains(t, err, fs.ErrOwnerOnly.Msg)
+
+	// 5. Writable Alice CAN create, rename, and soft-delete under /Collab, AND CANNOT modify Permissions!
+	created, err := aliceFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab/draft.txt", bobHashID)), types.FileTypeFile)
+	require.NoError(t, err)
+	require.Equal(t, bob.ID, created.OwnerID())
+
+	_, _, err = aliceFS.Rename(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab/draft.txt", bobHashID)), "final.txt")
+	require.NoError(t, err)
+
+	err = aliceFS.PatchProps(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab", bobHashID)), &types.FileProps{
+		Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
+	}, false)
+	assertOwnerOnly(err)
+
+	// Collaborator can update non-permission props (view).
+	err = aliceFS.PatchProps(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab", bobHashID)), &types.FileProps{
+		View: &types.ExplorerView{PageSize: 50, View: "grid"},
+	}, false)
+	require.NoError(t, err)
+
+	err = aliceFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab/final.txt", bobHashID)))
+	require.NoError(t, err)
+
+	// 6. Admin browsing Bob's files stays read-only (does not pick up collaborator write capabilities).
+	adminPerms := &boolset.BooleanSet{}
+	boolset.Set(types.GroupPermissionIsAdmin, true, adminPerms)
+	adminGroup, err := client.Group.Create().SetName("admins").SetPermissions(adminPerms).SetStoragePoliciesID(policy.ID).Save(ctx)
+	require.NoError(t, err)
+	adminUser, err := client.User.Create().SetEmail("admin@example.com").SetNick("admin").SetStatus(user.StatusActive).SetGroupID(adminGroup.ID).Save(ctx)
+	require.NoError(t, err)
+	adminUser.Edges.Group = adminGroup
+
+	adminFS := newDBFS(adminUser)
+	defer adminFS.Recycle()
+	_, adminList, err := adminFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
+	require.NoError(t, err)
+	require.False(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityCreateFile)))
+	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityListChildren)))
 }

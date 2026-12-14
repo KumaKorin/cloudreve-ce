@@ -14,6 +14,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent/predicate"
 	"github.com/cloudreve/Cloudreve/v4/ent/schema"
 	"github.com/cloudreve/Cloudreve/v4/ent/share"
+	"github.com/cloudreve/Cloudreve/v4/ent/user"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
@@ -235,6 +236,9 @@ type FileClient interface {
 	DeleteByUser(ctx context.Context, uid int) error
 	// FlattenListFiles list files ignoring hierarchy
 	FlattenListFiles(ctx context.Context, args *FlattenListFileParameters) (*ListFileResult, error)
+	// ListFilesWithPermissions returns non-symbolic files not owned by excludeUserID
+	// that carry non-nil File.Props (for file-ACL evaluation in "shared with me").
+	ListFilesWithPermissions(ctx context.Context, excludeUserID int) ([]*ent.File, error)
 	// Update updates a file
 	Update(ctx context.Context, file *ent.File) (*ent.File, error)
 	// ListEntities lists entities
@@ -1369,6 +1373,23 @@ func (f *fileClient) GetByIDs(ctx context.Context, ids []int, page int) ([]*ent.
 	}
 
 	return res, page + 1, nil
+}
+
+func (f *fileClient) ListFilesWithPermissions(ctx context.Context, excludeUserID int) ([]*ent.File, error) {
+	query := f.client.File.Query().
+		Where(
+			file.IsSymbolic(false),
+			file.FileChildrenNotNil(),
+			file.OwnerIDNEQ(excludeUserID),
+			file.PropsNotNil(),
+			file.HasOwnerWith(user.StatusEQ(user.StatusActive)),
+		).
+		Order(file.ByID(sql.OrderDesc()))
+
+	ctx = context.WithValue(ctx, LoadFileUser{}, true)
+	ctx = context.WithValue(ctx, LoadUserGroup{}, true)
+	ctx = context.WithValue(ctx, LoadFilePublicMetadata{}, true)
+	return withFileEagerLoading(ctx, query).All(ctx)
 }
 
 func (f *fileClient) FlattenListFiles(ctx context.Context, args *FlattenListFileParameters) (*ListFileResult, error) {

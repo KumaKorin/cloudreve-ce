@@ -294,6 +294,10 @@ func (n *shareNavigator) latestSharedSingleFile(ctx context.Context) (*File, err
 	return nil, fs.ErrPathNotExist
 }
 
+func (n *shareNavigator) IsACLControlled() bool {
+	return true
+}
+
 func (n *shareNavigator) HasPermission(perm types.FilePermission) bool {
 	if n.evaluatedPerm == "" {
 		return false

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
@@ -24,10 +23,10 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
 		return fmt.Errorf("failed to get target file: %w", err)
 	}
 
-	if uri.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok {
-			if !sn.HasPermission(types.FilePermissionUpdate) {
-				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission in share"))
+	if props.Permissions == nil {
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionUpdate) {
+				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
 			}
 			ctx = WithBypassOwnerCheck(ctx)
 		}
@@ -91,13 +90,11 @@ func (f *DBFS) PatchMetadata(ctx context.Context, path []*fs.URI, metas ...fs.Me
 		}
 
 		fileCtx := ctx
-		if p.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok {
-				if !sn.HasPermission(types.FilePermissionUpdate) {
-					return fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission in share"))
-				}
-				fileCtx = WithBypassOwnerCheck(ctx)
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionUpdate) {
+				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
 			}
+			fileCtx = WithBypassOwnerCheck(ctx)
 		}
 
 		// Require Update permission

@@ -477,10 +477,8 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 
 	// Calculate folder summary if requested
 	if o.loadFolderSummary && target != nil && target.Type() == types.FileTypeFolder {
-		if path.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok && sn.HasPermission(types.FilePermissionList) {
-				ctx = WithBypassOwnerCheck(ctx)
-			}
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() && an.HasPermission(types.FilePermissionList) {
+			ctx = WithBypassOwnerCheck(ctx)
 		}
 
 		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
@@ -582,10 +580,9 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
 		return err
 	}
 
-	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok && (sn.HasPermission(types.FilePermissionRead) || sn.HasPermission(types.FilePermissionList)) {
-			ctx = WithBypassOwnerCheck(ctx)
-		}
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() &&
+		(an.HasPermission(types.FilePermissionRead) || an.HasPermission(types.FilePermissionList)) {
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	// Require Read or List permission
@@ -826,6 +823,8 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 	var capSet *boolset.BooleanSet
 	if _, ok := res.(*shareNavigator); ok {
 		capSet = shareNavigatorCapability
+	} else if mn, ok := res.(*myNavigator); ok && mn.IsACLControlled() {
+		capSet = myNavigatorCapability
 	} else {
 		capSet = res.Capabilities(false).Capability
 	}
@@ -917,19 +916,16 @@ func WithBypassOwnerCheck(ctx context.Context) context.Context {
 }
 
 func checkSharePermission(ctx context.Context, path *fs.URI, navigator Navigator, anyOf ...types.FilePermission) error {
-	if path.FileSystem() != constants.FileSystemShare {
-		return nil
-	}
 	if bypass, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); ok && bypass {
 		return nil
 	}
-	if sn, ok := navigator.(*shareNavigator); ok {
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		for _, p := range anyOf {
-			if sn.HasPermission(p) {
+			if an.HasPermission(p) {
 				return nil
 			}
 		}
-		return fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission in share"))
+		return fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission"))
 	}
 	return nil
 }

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/user"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
@@ -58,13 +57,11 @@ func (f *DBFS) Create(ctx context.Context, path *fs.URI, fileType types.FileType
 			WithError(fmt.Errorf("object with the same name but different type %v already exist", ancestor.Type()))
 	}
 
-	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok {
-			if !sn.HasPermission(types.FilePermissionCreate) {
-				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission in share"))
-			}
-			ctx = WithBypassOwnerCheck(ctx)
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if !an.HasPermission(types.FilePermissionCreate) {
+			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission"))
 		}
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && ancestor.Owner().ID != f.user.ID {
@@ -172,13 +169,11 @@ func (f *DBFS) Rename(ctx context.Context, path *fs.URI, newName string) (fs.Fil
 	}
 	oldName := target.Name()
 
-	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok {
-			if !sn.HasPermission(types.FilePermissionUpdate) {
-				return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no rename permission in share"))
-			}
-			ctx = WithBypassOwnerCheck(ctx)
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if !an.HasPermission(types.FilePermissionUpdate) {
+			return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no rename permission"))
 		}
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.Owner().ID != f.user.ID {
@@ -285,14 +280,12 @@ func (f *DBFS) SoftDelete(ctx context.Context, path ...*fs.URI) error {
 		}
 
 		fileCtx := ctx
-		if p.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok {
-				if !sn.HasPermission(types.FilePermissionDelete) {
-					ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission in share")))
-					continue
-				}
-				fileCtx = WithBypassOwnerCheck(ctx)
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionDelete) {
+				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
+				continue
 			}
+			fileCtx = WithBypassOwnerCheck(ctx)
 		}
 
 		if _, ok := fileCtx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.Owner().ID != f.user.ID {
@@ -389,14 +382,12 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 		}
 
 		fileCtx := ctx
-		if p.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok {
-				if !sn.HasPermission(types.FilePermissionDelete) {
-					ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission in share")))
-					continue
-				}
-				fileCtx = WithBypassOwnerCheck(ctx)
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionDelete) {
+				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
+				continue
 			}
+			fileCtx = WithBypassOwnerCheck(ctx)
 		}
 
 		if _, ok := fileCtx.Value(ByPassOwnerCheckCtxKey{}).(bool); !o.SysSkipSoftDelete && !ok && target.Owner().ID != f.user.ID {
@@ -462,17 +453,15 @@ func (f *DBFS) VersionControl(ctx context.Context, path *fs.URI, versionId int, 
 		return nil, fmt.Errorf("failed to get target file: %w", err)
 	}
 
-	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok {
-			perm := types.FilePermissionUpdate
-			if delete {
-				perm = types.FilePermissionDelete
-			}
-			if !sn.HasPermission(perm) {
-				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no version control permission in share"))
-			}
-			ctx = WithBypassOwnerCheck(ctx)
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		perm := types.FilePermissionUpdate
+		if delete {
+			perm = types.FilePermissionDelete
 		}
+		if !an.HasPermission(perm) {
+			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no version control permission"))
+		}
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.Owner().ID != f.user.ID {
@@ -592,16 +581,15 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 		return nil, fmt.Errorf("faield to get destination folder: %w", err)
 	}
 
-	if dst.FileSystem() == constants.FileSystemShare {
-		if sn, ok := dstNavigator.(*shareNavigator); ok {
-			if !sn.HasPermission(types.FilePermissionCreate) {
-				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission in destination share"))
-			}
-			ctx = WithBypassOwnerCheck(ctx)
+	dstCtx := ctx
+	if an, ok := dstNavigator.(aclNavigator); ok && an.IsACLControlled() {
+		if !an.HasPermission(types.FilePermissionCreate) {
+			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission in destination"))
 		}
+		dstCtx = WithBypassOwnerCheck(ctx)
 	}
 
-	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && destination.Owner().ID != f.user.ID {
+	if _, ok := dstCtx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && destination.Owner().ID != f.user.ID {
 		return nil, fs.ErrOwnerOnly
 	}
 
@@ -638,22 +626,25 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 		}
 
 		fileCtx := ctx
-		if p.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok {
-				perm := types.FilePermissionDelete
-				if isCopy {
-					perm = types.FilePermissionRead
-				}
-				if !sn.HasPermission(perm) {
-					ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission in source share")))
-					continue
-				}
-				fileCtx = WithBypassOwnerCheck(ctx)
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			perm := types.FilePermissionDelete
+			if isCopy {
+				perm = types.FilePermissionRead
 			}
+			if !an.HasPermission(perm) {
+				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission on source")))
+				continue
+			}
+			fileCtx = WithBypassOwnerCheck(ctx)
 		}
 
 		if _, ok := fileCtx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.Owner().ID != f.user.ID {
 			ae.Add(p.String(), fs.ErrOwnerOnly)
+			continue
+		}
+
+		if !isCopy && target.Owner().ID != destination.Owner().ID {
+			ae.Add(p.String(), fs.ErrNotSupportedAction.WithError(fmt.Errorf("cannot move files across different owners")))
 			continue
 		}
 

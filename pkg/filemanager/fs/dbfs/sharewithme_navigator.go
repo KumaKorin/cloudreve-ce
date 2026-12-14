@@ -10,6 +10,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	entfile "github.com/cloudreve/Cloudreve/v4/ent/file"
+	"github.com/cloudreve/Cloudreve/v4/ent/user"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
@@ -93,7 +94,7 @@ func (t *sharedWithMeNavigator) To(ctx context.Context, path *fs.URI) (*File, er
 }
 
 func (t *sharedWithMeNavigator) Children(ctx context.Context, parent *File, args *ListArgs) (*ListResult, error) {
-	if t.settingClient != nil && t.settingClient.SharedWithMeMode(ctx) == setting.SharedWithMeModeACL && t.shareClient != nil {
+	if t.settingClient != nil && t.settingClient.SharedWithMeMode(ctx) == setting.SharedWithMeModeACL && t.fileClient != nil {
 		return t.childrenACL(ctx, args)
 	}
 
@@ -195,7 +196,7 @@ func (t *sharedWithMeNavigator) childrenACL(ctx context.Context, args *ListArgs)
 		streamCallback = args.StreamCallback
 	}
 
-	if t.user.Edges.Group == nil || !t.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionShareDownload)) {
+	if inventory.IsAnonymousUser(t.user) {
 		return &ListResult{
 			Files: []*File{},
 			Pagination: &inventory.PaginationResults{
@@ -206,55 +207,46 @@ func (t *sharedWithMeNavigator) childrenACL(ctx context.Context, args *ListArgs)
 		}, nil
 	}
 
-	shares, err := t.shareClient.ListAccessibleCandidates(ctx, t.user.ID)
+	files, err := t.fileClient.ListFilesWithPermissions(ctx, t.user.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list accessible shares: %w", err)
+		return nil, fmt.Errorf("failed to list accessible files: %w", err)
 	}
 
-	inRootCache := make(map[int]bool)
-	matched := make([]*File, 0, len(shares))
+	pathCache := make(map[int]ownerPathNode)
+	matched := make([]*File, 0, len(files))
 	capBs := t.Capabilities(false).Capability
 
-	for _, s := range shares {
-		if s.Password != "" || inventory.IsValidShare(s) != nil {
+	for _, srcFile := range files {
+		if srcFile == nil || srcFile.Props == nil || srcFile.Props.Permissions == nil {
 			continue
 		}
 
-		owner := s.Edges.User
-		srcFile := s.Edges.File
-		if owner == nil || owner.ID == t.user.ID || srcFile == nil {
+		owner := srcFile.Edges.Owner
+		if owner == nil || owner.ID == t.user.ID || owner.Status != user.StatusActive {
 			continue
 		}
 
-		var permSetting *types.PermissionSettingReq
-		if s.Props != nil {
-			permSetting = s.Props.Permissions
-		}
-		permStr := EvaluateSharePermission(permSetting, t.user, owner, t.hasher)
-		bs, err := boolset.FromString(permStr)
-		if err != nil || (!bs.Enabled(int(types.FilePermissionRead)) && !bs.Enabled(int(types.FilePermissionList))) {
+		if !IsExplicitlyTargeted(srcFile.Props.Permissions, t.user, owner, t.hasher) {
 			continue
 		}
 
-		if !t.isInRootTree(ctx, srcFile, inRootCache) {
+		permStr := EvaluateFilePermission(srcFile.Props.Permissions, t.user, owner, t.hasher)
+		if !hasAnyFilePerm(permStr, types.FilePermissionRead, types.FilePermissionList) {
 			continue
 		}
 
-		shareHashID := hashid.EncodeShareID(t.hasher, s.ID)
-		shareRootURI, err := fs.NewUriFromString(fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, shareHashID, constants.FileSystemShare))
-		if err != nil {
+		segments, inRoot := t.resolveOwnerRootPath(ctx, srcFile, pathCache)
+		if !inRoot || len(segments) == 0 {
 			continue
 		}
-		redirectURI := shareRootURI
-		if types.FileType(srcFile.Type) == types.FileTypeFile {
-			redirectURI = shareRootURI.Join(srcFile.Name)
-		}
+
+		ownerHashID := hashid.EncodeUserID(t.hasher, owner.ID)
+		targetURI := newMyIDUri(ownerHashID).Join(segments...)
 
 		modelCopy := *srcFile
-		modelCopy.IsSymbolic = true
 		modelCopy.Edges.Shares = nil
 
-		metaCopy := make([]*ent.Metadata, 0, len(srcFile.Edges.Metadata)+2)
+		metaCopy := make([]*ent.Metadata, 0, len(srcFile.Edges.Metadata)+1)
 		for _, m := range srcFile.Edges.Metadata {
 			if m.Name == MetadataSharedRedirect || m.Name == MetadataSharedOwner || m.Name == MetadataRestoreUri {
 				continue
@@ -262,15 +254,14 @@ func (t *sharedWithMeNavigator) childrenACL(ctx context.Context, args *ListArgs)
 			metaCopy = append(metaCopy, m)
 		}
 		metaCopy = append(metaCopy,
-			&ent.Metadata{Name: MetadataSharedRedirect, Value: redirectURI.String(), IsPublic: true},
-			&ent.Metadata{Name: MetadataSharedOwner, Value: hashid.EncodeUserID(t.hasher, owner.ID), IsPublic: true},
+			&ent.Metadata{Name: MetadataSharedOwner, Value: ownerHashID, IsPublic: true},
 		)
 		modelCopy.Edges.Metadata = metaCopy
 
 		f := newFile(nil, &modelCopy)
 		f.OwnerModel = owner
 		f.PermissionStr = permStr
-		f.Path[pathIndexUser] = newSharedWithMeUri(shareHashID)
+		f.Path[pathIndexUser] = targetURI
 		f.CapabilitiesBs = capBs
 
 		if search != nil && !matchesSharedWithMeSearch(f, search) {
@@ -308,39 +299,59 @@ func (t *sharedWithMeNavigator) childrenACL(ctx context.Context, args *ListArgs)
 	}, nil
 }
 
-func (t *sharedWithMeNavigator) isInRootTree(ctx context.Context, f *ent.File, cache map[int]bool) bool {
-	if f == nil {
-		return false
+type ownerPathNode struct {
+	segments []string
+	inRoot   bool
+}
+
+func (t *sharedWithMeNavigator) resolveOwnerRootPath(ctx context.Context, f *ent.File, cache map[int]ownerPathNode) ([]string, bool) {
+	if f == nil || f.FileChildren == 0 {
+		return nil, false
 	}
 
+	chain := make([]*ent.File, 0, 8)
 	cur := f
-	visited := make([]int, 0, 8)
-	inRoot := false
+	var base ownerPathNode
 
 	for cur != nil {
 		if cached, ok := cache[cur.ID]; ok {
-			inRoot = cached
+			base = cached
 			break
 		}
-		visited = append(visited, cur.ID)
-
 		if cur.FileChildren == 0 {
-			inRoot = cur.Name == inventory.RootFolderName
+			base = ownerPathNode{
+				segments: nil,
+				inRoot:   cur.Name == inventory.RootFolderName,
+			}
+			cache[cur.ID] = base
 			break
 		}
-
+		chain = append(chain, cur)
 		parent, err := t.fileClient.GetParentFile(ctx, cur, false)
 		if err != nil {
-			inRoot = false
+			base = ownerPathNode{inRoot: false}
 			break
 		}
 		cur = parent
 	}
 
-	for _, id := range visited {
-		cache[id] = inRoot
+	if !base.inRoot {
+		for _, node := range chain {
+			cache[node.ID] = ownerPathNode{inRoot: false}
+		}
+		return nil, false
 	}
-	return inRoot
+
+	segments := append([]string(nil), base.segments...)
+	for i := len(chain) - 1; i >= 0; i-- {
+		node := chain[i]
+		segments = append(segments, node.Name)
+		cache[node.ID] = ownerPathNode{
+			segments: append([]string(nil), segments...),
+			inRoot:   true,
+		}
+	}
+	return segments, true
 }
 
 func matchesSharedWithMeSearch(f *File, s *inventory.SearchFileParameters) bool {

@@ -21,14 +21,15 @@ var myNavigatorCapability = &boolset.BooleanSet{}
 // NewMyNavigator creates a navigator for user's "my" file system.
 func NewMyNavigator(u *ent.User, fileClient inventory.FileClient, userClient inventory.UserClient, l logging.Logger,
 	config *setting.DBFS, hasher hashid.Encoder) Navigator {
-	return &myNavigator{
-		user:          u,
-		l:             l,
-		fileClient:    fileClient,
-		userClient:    userClient,
-		config:        config,
-		baseNavigator: newBaseNavigator(fileClient, defaultFilter, u, hasher, config),
+	n := &myNavigator{
+		user:       u,
+		l:          l,
+		fileClient: fileClient,
+		userClient: userClient,
+		config:     config,
 	}
+	n.baseNavigator = newBaseNavigator(fileClient, n.filterChild, u, hasher, config)
+	return n
 }
 
 type myNavigator struct {
@@ -44,6 +45,10 @@ type myNavigator struct {
 	persist        func()
 	// readOnly is true when an administrator is browsing another user's files.
 	readOnly bool
+	// crossUserACL is true when a non-admin user accesses another user's files via File.Props.Permissions.
+	crossUserACL    bool
+	evaluatedPerm   string
+	evaluatedPermBs *boolset.BooleanSet
 }
 
 // myNavigatorReadOnlyCapability is the capability set exposed to administrators
@@ -65,7 +70,55 @@ func (n *myNavigator) capability() *boolset.BooleanSet {
 	if n.readOnly {
 		return myNavigatorReadOnlyCapability
 	}
+	if n.crossUserACL {
+		if n.evaluatedPerm == "" {
+			return myNavigatorCapability
+		}
+		return capabilitiesFromFilePerm(n.evaluatedPerm, true)
+	}
 	return myNavigatorCapability
+}
+
+func (n *myNavigator) IsACLControlled() bool {
+	return n.crossUserACL
+}
+
+func (n *myNavigator) HasPermission(perm types.FilePermission) bool {
+	if !n.crossUserACL {
+		return true
+	}
+	if n.evaluatedPermBs == nil {
+		if n.evaluatedPerm == "" {
+			return false
+		}
+		bs, err := boolset.FromString(n.evaluatedPerm)
+		if err != nil {
+			return false
+		}
+		n.evaluatedPermBs = bs
+	}
+	return n.evaluatedPermBs.Enabled(int(perm))
+}
+
+func (n *myNavigator) filterChild(_ context.Context, f *File) (*File, bool) {
+	if !n.crossUserACL || f == nil {
+		return f, true
+	}
+
+	perm := n.evaluatedPerm
+	if f.Parent != nil && f.Parent.PermissionStr != "" {
+		perm = f.Parent.PermissionStr
+	}
+	if f.Model != nil && f.Model.Props != nil && f.Model.Props.Permissions != nil {
+		perm = EvaluateFilePermission(f.Model.Props.Permissions, n.user, n.root.OwnerModel, n.hasher)
+		if !hasAnyFilePerm(perm, types.FilePermissionRead, types.FilePermissionList) {
+			return nil, false
+		}
+	}
+
+	f.PermissionStr = perm
+	f.CapabilitiesBs = capabilitiesFromFilePerm(perm, true)
+	return f, true
 }
 
 func (n *myNavigator) Recycle() {
@@ -89,7 +142,18 @@ func (n *myNavigator) RestoreState(s State) error {
 	n.disableRecycle = true
 	if state, ok := s.(*File); ok {
 		n.root = state
-		n.readOnly = state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID
+		n.evaluatedPerm = ""
+		n.evaluatedPermBs = nil
+		if state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID {
+			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+			if isAdmin {
+				n.readOnly = true
+				n.crossUserACL = false
+			} else {
+				n.readOnly = false
+				n.crossUserACL = true
+			}
+		}
 		return nil
 	}
 
@@ -107,13 +171,17 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 		if err != nil {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("invalid user id"))
 		}
+		isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
 		if fsUid != n.user.ID {
-			// Only administrators may browse other users' files, read-only.
-			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
-			if !isAdmin {
-				return nil, ErrPermissionDenied
+			if isAdmin {
+				// Administrators browse other users' files read-only.
+				n.readOnly = true
+				n.crossUserACL = false
+			} else {
+				// Non-admin users may access another user's files only via explicit File.Props.Permissions.
+				n.readOnly = false
+				n.crossUserACL = true
 			}
-			n.readOnly = true
 		}
 
 		ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
@@ -122,7 +190,7 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("user not found: %w", err))
 		}
 
-		if targetUser.Status != user.StatusActive && !n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+		if targetUser.Status != user.StatusActive && !isAdmin {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("inactive user"))
 		}
 
@@ -143,13 +211,58 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 
 	current, lastAncestor := n.root, n.root
 	elements := path.Elements()
-	var err error
+	var walkErr error
+	var failedElement string
 	for index, element := range elements {
 		lastAncestor = current
-		current, err = n.walkNext(ctx, current, element, index == len(elements)-1)
-		if err != nil {
-			return lastAncestor, fmt.Errorf("failed to walk into %q: %w", element, err)
+		current, walkErr = n.walkNext(ctx, current, element, index == len(elements)-1)
+		if walkErr != nil {
+			failedElement = element
+			break
 		}
+	}
+
+	if n.crossUserACL {
+		checkNode := current
+		if walkErr != nil {
+			checkNode = lastAncestor
+		}
+
+		var effectiveSetting *types.PermissionSettingReq
+		for cur := checkNode; cur != nil; cur = cur.Parent {
+			if cur.Model != nil && cur.Model.Props != nil && cur.Model.Props.Permissions != nil {
+				effectiveSetting = cur.Model.Props.Permissions
+				break
+			}
+		}
+		if effectiveSetting == nil {
+			return nil, ErrPermissionDenied
+		}
+
+		permStr := EvaluateFilePermission(effectiveSetting, n.user, n.root.OwnerModel, n.hasher)
+		if !hasAnyFilePerm(permStr,
+			types.FilePermissionRead,
+			types.FilePermissionList,
+			types.FilePermissionUpdate,
+			types.FilePermissionCreate,
+			types.FilePermissionDelete,
+			types.FilePermissionShare,
+		) {
+			return nil, ErrPermissionDenied
+		}
+
+		bs, err := boolset.FromString(permStr)
+		if err != nil {
+			return nil, ErrPermissionDenied
+		}
+		n.evaluatedPerm = permStr
+		n.evaluatedPermBs = bs
+		checkNode.PermissionStr = permStr
+		checkNode.CapabilitiesBs = n.Capabilities(false).Capability
+	}
+
+	if walkErr != nil {
+		return lastAncestor, fmt.Errorf("failed to walk into %q: %w", failedElement, walkErr)
 	}
 
 	return current, nil
