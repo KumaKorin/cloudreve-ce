@@ -198,6 +198,11 @@ AdminNavigationItems = [
     path: "/admin/blob",
   },
   {
+    label: "dashboard:nav.duplicates",
+    icon: [BoxMultipleFilled, BoxMultiple],
+    path: "/admin/duplicates",
+  },
+  {
     label: "dashboard:nav.shares",
     icon: [ShareAndroid, ShareOutlined],
     path: "/admin/share",

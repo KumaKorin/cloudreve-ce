@@ -194,6 +194,7 @@ const Settings = () => {
                     "filter_email_provider",
                     "filter_email_provider_rule",
                     "disable_sub_address_email",
+                    "shared_with_me_mode",
                   ]}
                 >
                   <UserSession />

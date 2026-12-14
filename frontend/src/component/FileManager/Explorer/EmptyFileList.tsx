@@ -47,6 +47,16 @@ export const SearchLimitReached = () => {
 
 export const SharedWithMeEmpty = () => {
   const { t } = useTranslation("application");
+  const sharedWithMeMode = useAppSelector((state) => state.siteConfig.explorer.config.shared_with_me_mode);
+
+  if (sharedWithMeMode === "acl") {
+    return (
+      <Nothing
+        primary={t("application:fileManager.shareWithMeEmpty")}
+        secondary={t("application:fileManager.shareWithMeAclEmptyDes")}
+      />
+    );
+  }
 
   return (
     <Stack spacing={1}>

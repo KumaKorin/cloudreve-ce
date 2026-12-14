@@ -106,6 +106,7 @@ export enum QueueType {
   RECYCLE = "recycle",
   THUMB = "thumb",
   REMOTE_DOWNLOAD = "remote_download",
+  SHA256 = "sha256",
 }
 
 export interface QueueMetric {
@@ -243,6 +244,7 @@ export interface PolicySetting {
   use_cname?: boolean;
   source_auth?: boolean;
   qiniu_upload_cdn?: boolean;
+  save_sha256?: boolean;
   chunk_concurrency?: number;
   encryption?: boolean;
 }
@@ -427,6 +429,74 @@ export interface Entity extends CommonMixin {
 
 export interface EntityProps {
   encrypt_metadata?: EncryptMetadata;
+  sha256?: string;
+  sha1?: string;
+}
+
+export interface SHA256BackfillStatus {
+  policy_id: number;
+  status: "idle" | "running" | "completed" | "cancelled" | "error";
+  total: number;
+  processed: number;
+  skipped: number;
+  failed: number;
+  last_error?: string;
+  started_at?: string;
+  finished_at?: string;
+}
+
+export interface ListDuplicateEntitiesService {
+  policy_id?: number;
+  page?: number;
+  page_size?: number;
+}
+
+export interface DuplicateEntityFile {
+  id: number;
+  name: string;
+  owner_id: number;
+  owner_email?: string;
+}
+
+export interface DuplicateEntityItem {
+  id: number;
+  source: string;
+  size: number;
+  reference_count: number;
+  storage_policy_id: number;
+  policy_name?: string;
+  created_at: string;
+  files: DuplicateEntityFile[];
+}
+
+export interface DuplicateEntityGroup {
+  sha256: string;
+  sha1?: string;
+  size: number;
+  storage_policy_id: number;
+  policy_name?: string;
+  count: number;
+  reclaimable_size: number;
+  entities: DuplicateEntityItem[];
+}
+
+export interface DuplicateEntitiesSummary {
+  total_groups: number;
+  total_redundant_entities: number;
+  reclaimable_size: number;
+  hashed_entities: number;
+  unhashed_entities: number;
+  encrypted_entities: number;
+}
+
+export interface ListDuplicateEntitiesResponse {
+  summary: DuplicateEntitiesSummary;
+  groups: DuplicateEntityGroup[];
+  pagination: {
+    total_items: number;
+    page: number;
+    page_size: number;
+  };
 }
 
 export interface EncryptMetadata {
@@ -551,6 +621,11 @@ export interface Share extends CommonMixin {
   downloads?: number;
   expires?: string;
   remain_downloads?: number;
+  props?: {
+    share_view?: boolean;
+    show_read_me?: boolean;
+    note?: string;
+  };
   edges: {
     user?: User;
     file?: File;

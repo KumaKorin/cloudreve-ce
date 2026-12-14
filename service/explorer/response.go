@@ -319,6 +319,8 @@ type Entity struct {
 	StoragePolicy *StoragePolicy   `json:"storage_policy,omitempty"`
 	CreatedBy     *user.User       `json:"created_by,omitempty"`
 	EncryptedWith types.Cipher     `json:"encrypted_with,omitempty"`
+	SHA256        string           `json:"sha256,omitempty"`
+	SHA1          string           `json:"sha1,omitempty"`
 }
 
 type Share struct {
@@ -344,6 +346,7 @@ type Share struct {
 	IsPrivate bool   `json:"is_private,omitempty"`
 	Password  string `json:"password,omitempty"`
 	ShareView bool   `json:"share_view,omitempty"`
+	Note      string `json:"note,omitempty"`
 
 	// Only viewable if explicitly unlocked by owner
 	SourceUri string `json:"source_uri,omitempty"`
@@ -388,7 +391,10 @@ func BuildShare(ctx context.Context, s *ent.Share, base *url.URL, hasher hashid.
 
 	if requester.ID == owner.ID {
 		res.IsPrivate = s.Password != ""
-		res.ShareView = s.Props != nil && s.Props.ShareView
+		if s.Props != nil {
+			res.ShareView = s.Props.ShareView
+			res.Note = s.Props.Note
+		}
 		res.PermissionSetting = permSetting
 	}
 
@@ -410,7 +416,7 @@ func BuildListResponse(ctx context.Context, u *ent.User, parent fs.File, res *fs
 		View:                  res.View,
 	}
 
-	if !res.Parent.IsNil() {
+	if !res.SingleFileView && !res.Parent.IsNil() {
 		r.Parent = *BuildFileResponse(ctx, u, res.Parent, hasher, res.Props.Capability)
 	}
 
@@ -502,6 +508,12 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
 		encryptedWith = e.Props().EncryptMetadata.Algorithm
 	}
 
+	var sha256Hash, sha1Hash string
+	if !e.Encrypted() && e.Props() != nil {
+		sha256Hash = e.Props().SHA256
+		sha1Hash = e.Props().SHA1
+	}
+
 	return Entity{
 		ID:            hashid.EncodeEntityID(hasher, e.ID()),
 		Type:          e.Type(),
@@ -510,6 +522,8 @@ func BuildEntity(ctx context.Context, extendedInfo *fs.FileExtendedInfo, e fs.En
 		Size:          e.Size(),
 		CreatedBy:     u,
 		EncryptedWith: encryptedWith,
+		SHA256:        sha256Hash,
+		SHA1:          sha1Hash,
 	}
 }
 

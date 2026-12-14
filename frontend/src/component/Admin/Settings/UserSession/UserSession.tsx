@@ -127,6 +127,30 @@ const UserSession = () => {
                 <NoMarginHelperText>{t("settings.defaultGroupDes")}</NoMarginHelperText>
               </FormControl>
             </SettingForm>
+            <SettingForm title={t("settings.sharedWithMeMode")} lgWidth={5}>
+              <FormControl>
+                <DenseSelect
+                  value={values.shared_with_me_mode || "link"}
+                  onChange={(e) =>
+                    setSettings({
+                      shared_with_me_mode: e.target.value as string,
+                    })
+                  }
+                >
+                  <SquareMenuItem value="link">
+                    <ListItemText slotProps={{ primary: { variant: "body2" } }}>
+                      {t("settings.sharedWithMeLinkMode")}
+                    </ListItemText>
+                  </SquareMenuItem>
+                  <SquareMenuItem value="acl">
+                    <ListItemText slotProps={{ primary: { variant: "body2" } }}>
+                      {t("settings.sharedWithMeAclMode")}
+                    </ListItemText>
+                  </SquareMenuItem>
+                </DenseSelect>
+                <NoMarginHelperText>{t("settings.sharedWithMeAclDes")}</NoMarginHelperText>
+              </FormControl>
+            </SettingForm>
             <SettingForm title={t("settings.defaultSymbolics")} lgWidth={5} pro>
               <FormControl>
                 <SharesInput />

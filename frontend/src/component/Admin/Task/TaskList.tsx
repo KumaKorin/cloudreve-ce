@@ -23,8 +23,9 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { batchDeleteTasks, getTaskList } from "../../../api/api";
 import { AdminListService, Task } from "../../../api/dashboard";
-import { useAppDispatch } from "../../../redux/hooks";
+import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
 import { confirmOperation } from "../../../redux/thunks/dialog";
+import { refreshPolicyOptions } from "../../../redux/thunks/settings";
 import { NoWrapTableCell, SecondaryButton, StyledTableContainerPaper } from "../../Common/StyledComponents";
 import ArrowSync from "../../Icons/ArrowSync";
 import Broom from "../../Icons/Broom";
@@ -51,7 +52,14 @@ const TaskList = () => {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
   const dispatch = useAppDispatch();
+  const policyOption = useAppSelector((state) => state.globalState.policyOptionCache);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!policyOption) {
+      dispatch(refreshPolicyOptions());
+    }
+  }, [policyOption, dispatch]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [page, setPage] = useQueryState(PageQuery, { defaultValue: "1" });
   const [pageSize, setPageSize] = useQueryState(PageSizeQuery, {

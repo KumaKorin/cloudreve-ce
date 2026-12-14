@@ -8,7 +8,6 @@ import (
 	"path"
 	"time"
 
-	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
@@ -34,9 +33,16 @@ func (f *DBFS) PreValidateUpload(ctx context.Context, dst *fs.URI, files ...fs.P
 		return fmt.Errorf("destination is not a folder")
 	}
 
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
+			return fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+		}
+		ctx = WithBypassOwnerCheck(ctx)
+	}
+
 	// check ownership
-	if f.user.ID != dstFile.OwnerID() {
-		return fmt.Errorf("failed to evaluate permission: %w", err)
+	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && f.user.ID != dstFile.OwnerID() {
+		return fs.ErrOwnerOnly
 	}
 
 	total := int64(0)
@@ -108,17 +114,15 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		return nil, fs.ErrPathNotExist
 	}
 
-	if req.Props.Uri.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok {
-			perm := types.FilePermissionCreate
-			if fileExisted {
-				perm = types.FilePermissionUpdate
-			}
-			if !sn.HasPermission(perm) {
-				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission in share"))
-			}
-			ctx = WithBypassOwnerCheck(ctx)
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		perm := types.FilePermissionCreate
+		if fileExisted {
+			perm = types.FilePermissionUpdate
 		}
+		if !an.HasPermission(perm) {
+			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+		}
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && ancestor.OwnerID() != f.user.ID {
@@ -292,7 +296,21 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 
 func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (fs.File, error) {
 	// Get placeholder file
-	file, err := f.Get(ctx, session.Props.Uri, WithFileEntities(), WithNotRoot())
+	getCtx := ctx
+	if navigator, err := f.getNavigator(ctx, session.Props.Uri, NavigatorCapabilityUploadFile, NavigatorCapabilityLockFile); err != nil {
+		return nil, err
+	} else {
+		if _, err := f.getFileByPath(ctx, navigator, session.Props.Uri); err != nil {
+			return nil, fmt.Errorf("failed to get placeholder file: %w", err)
+		}
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
+				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+			}
+			getCtx = WithBypassOwnerCheck(ctx)
+		}
+	}
+	file, err := f.Get(getCtx, session.Props.Uri, WithFileEntities(), WithNotRoot())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get placeholder file: %w", err)
 	}
@@ -388,7 +406,7 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 
 	f.emitFileModified(ctx, filePrivate)
 
-	file, err = f.Get(ctx, session.Props.Uri, WithFileEntities(), WithNotRoot())
+	file, err = f.Get(getCtx, session.Props.Uri, WithFileEntities(), WithNotRoot())
 	if err != nil {
 		return nil, fmt.Errorf("failed to get updated file: %w", err)
 	}
@@ -401,6 +419,20 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 // - File unlocked, upload session valid
 // - File unlocked, upload session not valid
 func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID string, session *fs.UploadSession) ([]fs.Entity, *fs.IndexDiff, error) {
+	if navigator, err := f.getNavigator(ctx, path, NavigatorCapabilityUploadFile, NavigatorCapabilityLockFile); err != nil {
+		return nil, nil, err
+	} else {
+		if _, err := f.getFileByPath(ctx, navigator, path); err != nil && !ent.IsNotFound(err) {
+			return nil, nil, fmt.Errorf("failed to get placeholder file: %w", err)
+		}
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) && !an.HasPermission(types.FilePermissionDelete) {
+				return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
+			}
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+	}
+
 	// Get placeholder file
 	file, err := f.Get(ctx, path, WithFileEntities(), WithNotRoot())
 	if err != nil {
@@ -421,10 +453,6 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 			release()
 			ctx = fs.LockSessionToContext(ctx, ls)
 		}
-	}
-
-	if path.FileSystem() == constants.FileSystemShare {
-		ctx = WithBypassOwnerCheck(ctx)
 	}
 
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && filePrivate.OwnerID() != f.user.ID {

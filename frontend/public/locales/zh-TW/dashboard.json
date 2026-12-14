@@ -171,6 +171,8 @@
     "customNavItems": "自定義側邊導航欄",
     "customNavItemsDes": "你可以在側邊導航欄中新增自定義的條目，用戶點擊後會跳轉到對應的鏈接。",
     "navItemUrl": "鏈接",
+    "navItemGroups": "可見使用者群組",
+    "allGroups": "所有使用者群組",
     "iconifyNamePlaceholder": "Iconify 圖標標識，比如：fluent:home-24-regular",
     "imageUrl": "圖片 URL",
     "iconifyName": "Iconify 圖標名",
@@ -837,7 +839,7 @@
     "sharedWithMeMode": "「與我共享」模式",
     "sharedWithMeLinkMode": "基於連結",
     "sharedWithMeAclMode": "基於權限",
-    "sharedWithMeAclDes": "基於連結模式只展示儲存在使用者檔案中的分享捷徑。基於權限模式會列出目前使用者透過權限設定可存取的所有有效分享連結，包括分享給所有人的連結。",
+    "sharedWithMeAclDes": "基於連結模式只展示儲存在使用者檔案中的分享捷徑。基於權限模式會列出其他使用者透過檔案「設定權限」明確授權給目前使用者（指定使用者、指定使用者群組或同群組）的檔案與目錄。",
     "ssoIconDes": "<0>Iconify</0> 圖示名稱或圖像 URL，留空使用預設圖示。"
   },
   "giftCodes": {
@@ -1295,6 +1297,7 @@
     "allowDownloadShare": "訪問分享連結",
     "allowDownloadShareDes": "關閉後，使用者無法檢視別人的分享連結。此項設定優先順序高於分享連結的許可權設定。",
     "deletedNode": "已刪除節點 #{{id}}",
+    "deletedGroup": "已刪除使用者群組 #{{id}}",
     "maxWalkedFiles": "最大遍歷檔案數",
     "maxWalkedFilesDes": "在某些需要深層遍歷檔案的操作中，最大允許遍歷的檔案數。",
     "trashBinDuration": "回收站保留時間（秒）",

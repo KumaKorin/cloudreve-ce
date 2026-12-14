@@ -18,6 +18,8 @@ import {
   GetSettingService,
   GroupEnt,
   HomepageSummary,
+  ListDuplicateEntitiesResponse,
+  ListDuplicateEntitiesService,
   ListEntityResponse,
   ListFileResponse,
   ListNodeResponse,
@@ -28,6 +30,7 @@ import {
   Node,
   OauthCredentialStatus,
   QueueMetric,
+  SHA256BackfillStatus,
   SetSettingService,
   Share as ShareEnt,
   Task,
@@ -2079,10 +2082,14 @@ export function getOauthAppRegistration(app_id: string): ThunkResponse<AppRegist
   };
 }
 
-export function sendConsentOauthApp(args: GrantService): ThunkResponse<GrantResponse> {
+export function sendConsentOauthApp(args: GrantService, deny = false): ThunkResponse<GrantResponse> {
   return async (dispatch, _getState) => {
     return await dispatch(
-      send(`/session/oauth/consent`, { method: "POST", data: args }, { bypassSnackbar: (e) => true, ...defaultOpts }),
+      send(
+        `/session/oauth/consent${deny ? "/deny" : ""}`,
+        { method: "POST", data: args },
+        { bypassSnackbar: (e) => true, ...defaultOpts },
+      ),
     );
   };
 }
@@ -2300,3 +2307,49 @@ export function getStoragePolicyOptions(): ThunkResponse<StoragePolicy[]> {
   };
 }
 
+export function getPolicySHA256BackfillStatus(policyId: number): ThunkResponse<SHA256BackfillStatus> {
+  return async (dispatch, _getState) => {
+    return await dispatch(
+      send(
+        `/admin/policy/sha256/backfill/${policyId}`,
+        { method: "GET" },
+        {
+          ...defaultOpts,
+        },
+      ),
+    );
+  };
+}
+
+export function triggerPolicySHA256Backfill(
+  policyId: number,
+  action: "start" | "cancel",
+): ThunkResponse<SHA256BackfillStatus> {
+  return async (dispatch, _getState) => {
+    return await dispatch(
+      send(
+        `/admin/policy/sha256/backfill/${policyId}`,
+        { method: "POST", data: { action } },
+        {
+          ...defaultOpts,
+        },
+      ),
+    );
+  };
+}
+
+export function getAdminDuplicateEntities(
+  req: ListDuplicateEntitiesService,
+): ThunkResponse<ListDuplicateEntitiesResponse> {
+  return async (dispatch, _getState) => {
+    return await dispatch(
+      send(
+        `/admin/entity/duplicates`,
+        { method: "POST", data: req },
+        {
+          ...defaultOpts,
+        },
+      ),
+    );
+  };
+}

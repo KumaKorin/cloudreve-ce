@@ -1,0 +1,895 @@
+From 70dda52aae619f5ccf14dd5c7152ae4a00a2496d Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 08:01:05 +0800
+Subject: [PATCH] feat(share): add ACL-based shared-with-me mode and admin
+ setting
+
+---
+ inventory/setting.go                          |   1 +
+ inventory/share.go                            |  24 ++
+ pkg/filemanager/fs/dbfs/dbfs.go               |   2 +-
+ .../fs/dbfs/sharewithme_navigator.go          | 322 ++++++++++++++++-
+ pkg/filemanager/fs/dbfs/sharewithme_test.go   | 338 ++++++++++++++++++
+ pkg/setting/provider.go                       |   9 +
+ pkg/setting/types.go                          |   7 +
+ service/admin/site.go                         |   3 +-
+ service/basic/site.go                         |   2 +
+ 9 files changed, 693 insertions(+), 15 deletions(-)
+ create mode 100644 pkg/filemanager/fs/dbfs/sharewithme_test.go
+
+diff --git a/inventory/setting.go b/inventory/setting.go
+index 14acf04..8efad8e 100644
+--- a/inventory/setting.go
++++ b/inventory/setting.go
+@@ -517,6 +517,7 @@ var DefaultSettings = map[string]string{
+ 	"filter_email_provider":                      "0",
+ 	"filter_email_provider_rule":                 "",
+ 	"disable_sub_address_email":                  "0",
++	"shared_with_me_mode":                        "link",
+ 	"default_group":                              `2`,
+ 	"fromName":                                   `Cloudreve`,
+ 	"mail_keepalive":                             `30`,
+diff --git a/inventory/share.go b/inventory/share.go
+index 0090154..b9499e1 100644
+--- a/inventory/share.go
++++ b/inventory/share.go
+@@ -55,6 +55,9 @@ type (
+ 		DeleteBatchByUserID(ctx context.Context, uid int, shareIds []int) error
+ 		// List returns a list of shares with the given args.
+ 		List(ctx context.Context, args *ListShareArgs) (*ListShareResult, error)
++		// ListAccessibleCandidates returns active, passwordless, non-expired shares
++		// not owned by excludeUserID for ACL evaluation in "shared with me".
++		ListAccessibleCandidates(ctx context.Context, excludeUserID int) ([]*ent.Share, error)
+ 		// CountByTimeRange counts the number of shares created in the given time range.
+ 		CountByTimeRange(ctx context.Context, start, end *time.Time) (int, error)
+ 	}
+@@ -257,6 +260,27 @@ func IsShareExpired(share *ent.Share) error {
+ 	return nil
+ }
+ 
++func (c *shareClient) ListAccessibleCandidates(ctx context.Context, excludeUserID int) ([]*ent.Share, error) {
++	now := time.Now()
++	q := c.client.Share.Query().
++		Where(
++			share.HasUserWith(
++				user.IDNEQ(excludeUserID),
++				user.StatusEQ(user.StatusActive),
++			),
++			share.Or(share.PasswordIsNil(), share.PasswordEQ("")),
++			share.Or(share.ExpiresIsNil(), share.ExpiresGT(now)),
++			share.Or(share.RemainDownloadsIsNil(), share.RemainDownloadsGT(0)),
++			share.HasFileWith(file.FileChildrenNotNil()),
++		).
++		Order(share.ByID(sql.OrderDesc()))
++
++	ctx = context.WithValue(ctx, LoadShareFile{}, true)
++	ctx = context.WithValue(ctx, LoadShareUser{}, true)
++	ctx = context.WithValue(ctx, LoadUserGroup{}, true)
++	return withShareEagerLoading(ctx, q).All(ctx)
++}
++
+ func (c *shareClient) List(ctx context.Context, args *ListShareArgs) (*ListShareResult, error) {
+ 	rawQuery := c.listQuery(args)
+ 	query := withShareEagerLoading(ctx, rawQuery)
+diff --git a/pkg/filemanager/fs/dbfs/dbfs.go b/pkg/filemanager/fs/dbfs/dbfs.go
+index 6fc240e..eb7ca03 100644
+--- a/pkg/filemanager/fs/dbfs/dbfs.go
++++ b/pkg/filemanager/fs/dbfs/dbfs.go
+@@ -793,7 +793,7 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
+ 		case constants.FileSystemTrash:
+ 			n = NewTrashNavigator(f.user, f.fileClient, f.l, config, f.hasher)
+ 		case constants.FileSystemSharedWithMe:
+-			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.l, config, f.hasher)
++			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.shareClient, f.settingClient, f.l, config, f.hasher)
+ 		default:
+ 			return nil, fmt.Errorf("unknown file system %q", pathFs)
+ 		}
+diff --git a/pkg/filemanager/fs/dbfs/sharewithme_navigator.go b/pkg/filemanager/fs/dbfs/sharewithme_navigator.go
+index 6c42a61..0162567 100644
+--- a/pkg/filemanager/fs/dbfs/sharewithme_navigator.go
++++ b/pkg/filemanager/fs/dbfs/sharewithme_navigator.go
+@@ -4,9 +4,12 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"sort"
++	"strings"
+ 
+ 	"github.com/cloudreve/Cloudreve/v4/application/constants"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
++	entfile "github.com/cloudreve/Cloudreve/v4/ent/file"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
+@@ -20,25 +23,29 @@ import (
+ var sharedWithMeNavigatorCapability = &boolset.BooleanSet{}
+ 
+ // NewSharedWithMeNavigator creates a navigator for user's "shared with me" file system.
+-func NewSharedWithMeNavigator(u *ent.User, fileClient inventory.FileClient, l logging.Logger,
+-	config *setting.DBFS, hasher hashid.Encoder) Navigator {
++func NewSharedWithMeNavigator(u *ent.User, fileClient inventory.FileClient, shareClient inventory.ShareClient,
++	settingClient setting.Provider, l logging.Logger, config *setting.DBFS, hasher hashid.Encoder) Navigator {
+ 	n := &sharedWithMeNavigator{
+-		user:       u,
+-		l:          l,
+-		fileClient: fileClient,
+-		config:     config,
+-		hasher:     hasher,
++		user:          u,
++		l:             l,
++		fileClient:    fileClient,
++		shareClient:   shareClient,
++		settingClient: settingClient,
++		config:        config,
++		hasher:        hasher,
+ 	}
+ 	n.baseNavigator = newBaseNavigator(fileClient, defaultFilter, u, hasher, config)
+ 	return n
+ }
+ 
+ type sharedWithMeNavigator struct {
+-	l          logging.Logger
+-	user       *ent.User
+-	fileClient inventory.FileClient
+-	config     *setting.DBFS
+-	hasher     hashid.Encoder
++	l             logging.Logger
++	user          *ent.User
++	fileClient    inventory.FileClient
++	shareClient   inventory.ShareClient
++	settingClient setting.Provider
++	config        *setting.DBFS
++	hasher        hashid.Encoder
+ 
+ 	root *File
+ 	*baseNavigator
+@@ -86,6 +93,10 @@ func (t *sharedWithMeNavigator) To(ctx context.Context, path *fs.URI) (*File, er
+ }
+ 
+ func (t *sharedWithMeNavigator) Children(ctx context.Context, parent *File, args *ListArgs) (*ListResult, error) {
++	if t.settingClient != nil && t.settingClient.SharedWithMeMode(ctx) == setting.SharedWithMeModeACL && t.shareClient != nil {
++		return t.childrenACL(ctx, args)
++	}
++
+ 	args.SharedWithMe = true
+ 	res, err := t.baseNavigator.children(ctx, nil, args)
+ 	if err != nil {
+@@ -127,15 +138,26 @@ func (n *sharedWithMeNavigator) FollowTx(ctx context.Context) (func(), error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	var newShareClient inventory.ShareClient
++	if n.shareClient != nil {
++		newShareClient, _, _, err = inventory.WithTx(ctx, n.shareClient)
++		if err != nil {
++			return nil, err
++		}
++	}
+ 
+-	oldFileClient := n.fileClient
++	oldFileClient, oldShareClient := n.fileClient, n.shareClient
+ 	revert := func() {
+ 		n.fileClient = oldFileClient
+ 		n.baseNavigator.fileClient = oldFileClient
++		n.shareClient = oldShareClient
+ 	}
+ 
+ 	n.fileClient = newFileClient
+ 	n.baseNavigator.fileClient = newFileClient
++	if n.shareClient != nil {
++		n.shareClient = newShareClient
++	}
+ 	return revert, nil
+ }
+ 
+@@ -149,3 +171,277 @@ func (n *sharedWithMeNavigator) GetView(ctx context.Context, file *File) *types.
+ 	}
+ 	return getDefaultView()
+ }
++
++func (t *sharedWithMeNavigator) childrenACL(ctx context.Context, args *ListArgs) (*ListResult, error) {
++	page := 0
++	pageSize := defaultPageSize
++	var orderBy string
++	var order inventory.OrderDirection
++	var search *inventory.SearchFileParameters
++	var streamCallback func([]*File)
++
++	if args != nil {
++		if args.Page != nil {
++			if args.Page.Page > 0 {
++				page = args.Page.Page
++			}
++			if args.Page.PageSize > 0 {
++				pageSize = args.Page.PageSize
++			}
++			orderBy = args.Page.OrderBy
++			order = args.Page.Order
++		}
++		search = args.Search
++		streamCallback = args.StreamCallback
++	}
++
++	if t.user.Edges.Group == nil || !t.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionShareDownload)) {
++		return &ListResult{
++			Files: []*File{},
++			Pagination: &inventory.PaginationResults{
++				Page:       page,
++				PageSize:   pageSize,
++				TotalItems: 0,
++			},
++		}, nil
++	}
++
++	shares, err := t.shareClient.ListAccessibleCandidates(ctx, t.user.ID)
++	if err != nil {
++		return nil, fmt.Errorf("failed to list accessible shares: %w", err)
++	}
++
++	inRootCache := make(map[int]bool)
++	matched := make([]*File, 0, len(shares))
++	capBs := t.Capabilities(false).Capability
++
++	for _, s := range shares {
++		if s.Password != "" || inventory.IsValidShare(s) != nil {
++			continue
++		}
++
++		owner := s.Edges.User
++		srcFile := s.Edges.File
++		if owner == nil || owner.ID == t.user.ID || srcFile == nil {
++			continue
++		}
++
++		var permSetting *types.PermissionSettingReq
++		if s.Props != nil {
++			permSetting = s.Props.Permissions
++		}
++		permStr := EvaluateSharePermission(permSetting, t.user, owner, t.hasher)
++		bs, err := boolset.FromString(permStr)
++		if err != nil || (!bs.Enabled(int(types.FilePermissionRead)) && !bs.Enabled(int(types.FilePermissionList))) {
++			continue
++		}
++
++		if !t.isInRootTree(ctx, srcFile, inRootCache) {
++			continue
++		}
++
++		shareHashID := hashid.EncodeShareID(t.hasher, s.ID)
++		shareRootURI, err := fs.NewUriFromString(fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, shareHashID, constants.FileSystemShare))
++		if err != nil {
++			continue
++		}
++		redirectURI := shareRootURI
++		if types.FileType(srcFile.Type) == types.FileTypeFile {
++			redirectURI = shareRootURI.Join(srcFile.Name)
++		}
++
++		modelCopy := *srcFile
++		modelCopy.IsSymbolic = true
++		modelCopy.Edges.Shares = nil
++
++		metaCopy := make([]*ent.Metadata, 0, len(srcFile.Edges.Metadata)+2)
++		for _, m := range srcFile.Edges.Metadata {
++			if m.Name == MetadataSharedRedirect || m.Name == MetadataSharedOwner || m.Name == MetadataRestoreUri {
++				continue
++			}
++			metaCopy = append(metaCopy, m)
++		}
++		metaCopy = append(metaCopy,
++			&ent.Metadata{Name: MetadataSharedRedirect, Value: redirectURI.String(), IsPublic: true},
++			&ent.Metadata{Name: MetadataSharedOwner, Value: hashid.EncodeUserID(t.hasher, owner.ID), IsPublic: true},
++		)
++		modelCopy.Edges.Metadata = metaCopy
++
++		f := newFile(nil, &modelCopy)
++		f.OwnerModel = owner
++		f.PermissionStr = permStr
++		f.Path[pathIndexUser] = newSharedWithMeUri(shareHashID)
++		f.CapabilitiesBs = capBs
++
++		if search != nil && !matchesSharedWithMeSearch(f, search) {
++			continue
++		}
++
++		matched = append(matched, f)
++	}
++
++	sortSharedWithMeFiles(matched, orderBy, order)
++
++	total := len(matched)
++	start := page * pageSize
++	if start > total {
++		start = total
++	}
++	end := start + pageSize
++	if end > total {
++		end = total
++	}
++	paged := matched[start:end]
++
++	if streamCallback != nil && len(paged) > 0 {
++		streamCallback(paged)
++	}
++
++	return &ListResult{
++		Files: paged,
++		Pagination: &inventory.PaginationResults{
++			Page:       page,
++			PageSize:   pageSize,
++			TotalItems: total,
++			IsCursor:   false,
++		},
++	}, nil
++}
++
++func (t *sharedWithMeNavigator) isInRootTree(ctx context.Context, f *ent.File, cache map[int]bool) bool {
++	if f == nil {
++		return false
++	}
++
++	cur := f
++	visited := make([]int, 0, 8)
++	inRoot := false
++
++	for cur != nil {
++		if cached, ok := cache[cur.ID]; ok {
++			inRoot = cached
++			break
++		}
++		visited = append(visited, cur.ID)
++
++		if cur.FileChildren == 0 {
++			inRoot = cur.Name == inventory.RootFolderName
++			break
++		}
++
++		parent, err := t.fileClient.GetParentFile(ctx, cur, false)
++		if err != nil {
++			inRoot = false
++			break
++		}
++		cur = parent
++	}
++
++	for _, id := range visited {
++		cache[id] = inRoot
++	}
++	return inRoot
++}
++
++func matchesSharedWithMeSearch(f *File, s *inventory.SearchFileParameters) bool {
++	if s == nil {
++		return true
++	}
++
++	if s.Type != nil && f.Type() != *s.Type {
++		return false
++	}
++
++	if len(s.Name) > 0 {
++		name := f.DisplayName()
++		lowerName := strings.ToLower(name)
++		matchedAny := false
++		matchedAll := true
++		for _, rawTerm := range s.Name {
++			term := strings.Trim(rawTerm, "\"")
++			var ok bool
++			if s.CaseFolding {
++				ok = strings.Contains(lowerName, strings.ToLower(term))
++			} else {
++				ok = strings.Contains(name, term)
++			}
++			if ok {
++				matchedAny = true
++			} else {
++				matchedAll = false
++			}
++		}
++		if s.NameOperatorOr && !matchedAny {
++			return false
++		}
++		if !s.NameOperatorOr && !matchedAll {
++			return false
++		}
++	}
++
++	if (s.SizeLte > 0 || s.SizeGte > 0) && (f.Size() < s.SizeGte || (s.SizeLte > 0 && f.Size() > s.SizeLte)) {
++		return false
++	}
++
++	if s.CreatedAtGte != nil && f.CreatedAt().Before(*s.CreatedAtGte) {
++		return false
++	}
++	if s.CreatedAtLte != nil && f.CreatedAt().After(*s.CreatedAtLte) {
++		return false
++	}
++	if s.UpdatedAtGte != nil && f.UpdatedAt().Before(*s.UpdatedAtGte) {
++		return false
++	}
++	if s.UpdatedAtLte != nil && f.UpdatedAt().After(*s.UpdatedAtLte) {
++		return false
++	}
++
++	return true
++}
++
++func sortSharedWithMeFiles(files []*File, orderBy string, order inventory.OrderDirection) {
++	desc := order == inventory.OrderDirectionDesc
++	sort.SliceStable(files, func(i, j int) bool {
++		a, b := files[i], files[j]
++		aFolder := a.Type() == types.FileTypeFolder
++		bFolder := b.Type() == types.FileTypeFolder
++		if aFolder != bFolder {
++			return aFolder
++		}
++
++		var cmp int
++		switch orderBy {
++		case entfile.FieldName:
++			cmp = strings.Compare(strings.ToLower(a.DisplayName()), strings.ToLower(b.DisplayName()))
++		case entfile.FieldSize:
++			switch {
++			case a.Size() < b.Size():
++				cmp = -1
++			case a.Size() > b.Size():
++				cmp = 1
++			}
++		case entfile.FieldCreatedAt:
++			if a.CreatedAt().Before(b.CreatedAt()) {
++				cmp = -1
++			} else if a.CreatedAt().After(b.CreatedAt()) {
++				cmp = 1
++			}
++		case entfile.FieldUpdatedAt:
++			if a.UpdatedAt().Before(b.UpdatedAt()) {
++				cmp = -1
++			} else if a.UpdatedAt().After(b.UpdatedAt()) {
++				cmp = 1
++			}
++		default:
++			return false
++		}
++
++		if cmp == 0 {
++			return false
++		}
++		if desc {
++			return cmp > 0
++		}
++		return cmp < 0
++	})
++}
+diff --git a/pkg/filemanager/fs/dbfs/sharewithme_test.go b/pkg/filemanager/fs/dbfs/sharewithme_test.go
+new file mode 100644
+index 0000000..8bf93bb
+--- /dev/null
++++ b/pkg/filemanager/fs/dbfs/sharewithme_test.go
+@@ -0,0 +1,338 @@
++package dbfs
++
++import (
++	"context"
++	"database/sql"
++	"fmt"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"entgo.io/ent/dialect"
++	entsql "entgo.io/ent/dialect/sql"
++	"github.com/cloudreve/Cloudreve/v4/application/constants"
++	"github.com/cloudreve/Cloudreve/v4/ent"
++	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
++	"github.com/cloudreve/Cloudreve/v4/ent/user"
++	"github.com/cloudreve/Cloudreve/v4/inventory"
++	"github.com/cloudreve/Cloudreve/v4/inventory/types"
++	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
++	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
++	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
++	"github.com/cloudreve/Cloudreve/v4/pkg/setting"
++	"github.com/stretchr/testify/require"
++)
++
++type stubSharedWithMeSettings struct {
++	setting.Provider
++	mode setting.SharedWithMeMode
++}
++
++func (s *stubSharedWithMeSettings) SharedWithMeMode(context.Context) setting.SharedWithMeMode {
++	return s.mode
++}
++
++func permBoolStr(flags ...types.FilePermission) string {
++	bs := &boolset.BooleanSet{0}
++	for _, f := range flags {
++		boolset.Set(f, true, bs)
++	}
++	s, _ := bs.String()
++	return s
++}
++
++func setupSharedWithMeFixture(t *testing.T, mode setting.SharedWithMeMode) (
++	*ent.Client, inventory.FileClient, inventory.ShareClient, hashid.Encoder,
++	*ent.Group, *ent.Group, *ent.User, *ent.User, *ent.User,
++	*ent.File, *ent.File, *stubSharedWithMeSettings,
++) {
++	t.Helper()
++
++	db, err := sql.Open("sqlite3", filepath.Join(t.TempDir(), "sharedwithme.db")+"?_fk=1")
++	require.NoError(t, err)
++	db.SetMaxOpenConns(1)
++	client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.SQLite, db)))
++	t.Cleanup(func() { require.NoError(t, client.Close()) })
++
++	ctx := context.Background()
++	require.NoError(t, client.Schema.Create(ctx))
++
++	encoder, err := hashid.New("test-salt")
++	require.NoError(t, err)
++
++	groupPerms := &boolset.BooleanSet{}
++	boolset.Set(types.GroupPermissionShareDownload, true, groupPerms)
++
++	groupA, err := client.Group.Create().SetName("groupA").SetPermissions(groupPerms).Save(ctx)
++	require.NoError(t, err)
++	groupB, err := client.Group.Create().SetName("groupB").SetPermissions(groupPerms).Save(ctx)
++	require.NoError(t, err)
++
++	bob, err := client.User.Create().
++		SetEmail("bob@example.com").
++		SetNick("bob").
++		SetStatus(user.StatusActive).
++		SetGroupID(groupA.ID).
++		Save(ctx)
++	require.NoError(t, err)
++	bob.Edges.Group = groupA
++
++	alice, err := client.User.Create().
++		SetEmail("alice@example.com").
++		SetNick("alice").
++		SetStatus(user.StatusActive).
++		SetGroupID(groupA.ID).
++		Save(ctx)
++	require.NoError(t, err)
++	alice.Edges.Group = groupA
++
++	charlie, err := client.User.Create().
++		SetEmail("charlie@example.com").
++		SetNick("charlie").
++		SetStatus(user.StatusActive).
++		SetGroupID(groupB.ID).
++		Save(ctx)
++	require.NoError(t, err)
++	charlie.Edges.Group = groupB
++
++	bobRoot, err := client.File.Create().
++		SetName(inventory.RootFolderName).
++		SetOwnerID(bob.ID).
++		SetType(int(types.FileTypeFolder)).
++		Save(ctx)
++	require.NoError(t, err)
++
++	bobTrash, err := client.File.Create().
++		SetName("trash-root").
++		SetOwnerID(bob.ID).
++		SetType(int(types.FileTypeFolder)).
++		Save(ctx)
++	require.NoError(t, err)
++
++	_, err = client.File.Create().
++		SetName(inventory.RootFolderName).
++		SetOwnerID(alice.ID).
++		SetType(int(types.FileTypeFolder)).
++		Save(ctx)
++	require.NoError(t, err)
++
++	_, err = client.File.Create().
++		SetName(inventory.RootFolderName).
++		SetOwnerID(charlie.ID).
++		SetType(int(types.FileTypeFolder)).
++		Save(ctx)
++	require.NoError(t, err)
++
++	fileClient := inventory.NewFileClient(client, conf.SQLiteDB, encoder)
++	shareClient := inventory.NewShareClient(client, conf.SQLiteDB, encoder)
++	settings := &stubSharedWithMeSettings{mode: mode}
++
++	return client, fileClient, shareClient, encoder, groupA, groupB, bob, alice, charlie, bobRoot, bobTrash, settings
++}
++
++func TestSharedWithMeNavigator_ACLMode(t *testing.T) {
++	ctx := context.Background()
++	client, fileClient, shareClient, encoder, _, groupB, bob, alice, charlie, bobRoot, bobTrash, settings :=
++		setupSharedWithMeFixture(t, setting.SharedWithMeModeACL)
++
++	noPerm := permBoolStr()
++	readListPerm := permBoolStr(types.FilePermissionRead, types.FilePermissionList)
++	aliceHashID := hashid.EncodeUserID(encoder, alice.ID)
++	bobHashID := hashid.EncodeUserID(encoder, bob.ID)
++	groupBHashID := hashid.EncodeGroupID(encoder, groupB.ID)
++
++	createFolder := func(parent *ent.File, name string) *ent.File {
++		f, err := client.File.Create().
++			SetName(name).
++			SetOwnerID(bob.ID).
++			SetParent(parent).
++			SetType(int(types.FileTypeFolder)).
++			Save(ctx)
++		require.NoError(t, err)
++		return f
++	}
++	createFile := func(parent *ent.File, name string) *ent.File {
++		f, err := client.File.Create().
++			SetName(name).
++			SetOwnerID(bob.ID).
++			SetParent(parent).
++			SetType(int(types.FileTypeFile)).
++			SetSize(128).
++			Save(ctx)
++		require.NoError(t, err)
++		return f
++	}
++	createShare := func(target *ent.File, password string, expires *time.Time, perms *types.PermissionSettingReq) *ent.Share {
++		q := client.Share.Create().
++			SetUserID(bob.ID).
++			SetFileID(target.ID).
++			SetProps(&types.ShareProps{Permissions: perms})
++		if password != "" {
++			q.SetPassword(password)
++		}
++		if expires != nil {
++			q.SetExpires(*expires)
++		}
++		s, err := q.Save(ctx)
++		require.NoError(t, err)
++		return s
++	}
++
++	explicitFolder := createFolder(bobRoot, "explicitFolder")
++	sExplicitFolder := createShare(explicitFolder, "", nil, &types.PermissionSettingReq{
++		UserExplicit: map[string]string{aliceHashID: readListPerm},
++		Everyone:     noPerm,
++		Anonymous:    noPerm,
++	})
++
++	explicitFile := createFile(bobRoot, "explicitFile.txt")
++	sExplicitFile := createShare(explicitFile, "", nil, &types.PermissionSettingReq{
++		UserExplicit: map[string]string{aliceHashID: readListPerm},
++		Everyone:     noPerm,
++		Anonymous:    noPerm,
++	})
++
++	groupFolder := createFolder(bobRoot, "groupFolder")
++	createShare(groupFolder, "", nil, &types.PermissionSettingReq{
++		GroupExplicit: map[string]string{groupBHashID: readListPerm},
++		Everyone:      noPerm,
++		Anonymous:     noPerm,
++	})
++
++	sameGroupFile := createFile(bobRoot, "sameGroupFile.txt")
++	createShare(sameGroupFile, "", nil, &types.PermissionSettingReq{
++		SameGroup: readListPerm,
++		Everyone:  noPerm,
++		Anonymous: noPerm,
++	})
++
++	publicFile := createFile(bobRoot, "publicFile.txt")
++	createShare(publicFile, "", nil, &types.PermissionSettingReq{
++		Everyone:  readListPerm,
++		Anonymous: noPerm,
++	})
++
++	privateFile := createFile(bobRoot, "privatePasswordFile.txt")
++	createShare(privateFile, "123456", nil, &types.PermissionSettingReq{
++		Everyone:  readListPerm,
++		Anonymous: readListPerm,
++	})
++
++	past := time.Now().Add(-time.Hour)
++	expiredFile := createFile(bobRoot, "expiredFile.txt")
++	createShare(expiredFile, "", &past, &types.PermissionSettingReq{
++		Everyone:  readListPerm,
++		Anonymous: readListPerm,
++	})
++
++	trashedFile := createFile(bobTrash, "trashedFile.txt")
++	createShare(trashedFile, "", nil, &types.PermissionSettingReq{
++		Everyone:  readListPerm,
++		Anonymous: readListPerm,
++	})
++
++	cfg := &setting.DBFS{MaxPageSize: 100}
++	listFor := func(u *ent.User, args *ListArgs) *ListResult {
++		nav := NewSharedWithMeNavigator(u, fileClient, shareClient, settings, nil, cfg, encoder)
++		res, err := nav.Children(ctx, nil, args)
++		require.NoError(t, err)
++		return res
++	}
++
++	// Alice sees explicitFolder, explicitFile.txt, sameGroupFile.txt, publicFile.txt
++	aliceRes := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
++	aliceNames := make([]string, 0, len(aliceRes.Files))
++	byName := make(map[string]*File, len(aliceRes.Files))
++	for _, f := range aliceRes.Files {
++		aliceNames = append(aliceNames, f.DisplayName())
++		byName[f.DisplayName()] = f
++	}
++	require.ElementsMatch(t, []string{"explicitFolder", "explicitFile.txt", "sameGroupFile.txt", "publicFile.txt"}, aliceNames)
++	require.Equal(t, 4, aliceRes.Pagination.TotalItems)
++
++	// Verify metadata and ownership on folder & single file
++	ef := byName["explicitFolder"]
++	require.NotNil(t, ef.Owner())
++	require.Equal(t, bob.ID, ef.Owner().ID)
++	require.Equal(t, bobHashID, ef.Metadata()[MetadataSharedOwner])
++	require.Equal(t,
++		fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, hashid.EncodeShareID(encoder, sExplicitFolder.ID), constants.FileSystemShare),
++		ef.Metadata()[MetadataSharedRedirect],
++	)
++
++	esf := byName["explicitFile.txt"]
++	require.Equal(t,
++		fmt.Sprintf("%s://%s@%s/explicitFile.txt", constants.CloudreveScheme, hashid.EncodeShareID(encoder, sExplicitFile.ID), constants.FileSystemShare),
++		esf.Metadata()[MetadataSharedRedirect],
++	)
++
++	// Charlie sees groupFolder and publicFile.txt
++	charlieRes := listFor(charlie, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
++	charlieNames := make([]string, 0, len(charlieRes.Files))
++	for _, f := range charlieRes.Files {
++		charlieNames = append(charlieNames, f.DisplayName())
++	}
++	require.ElementsMatch(t, []string{"groupFolder", "publicFile.txt"}, charlieNames)
++
++	// Bob (owner) sees none of his own shares
++	bobRes := listFor(bob, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
++	require.Empty(t, bobRes.Files)
++
++	// Search filter works
++	searchRes := listFor(alice, &ListArgs{
++		Page:   &inventory.PaginationArgs{PageSize: 50},
++		Search: &inventory.SearchFileParameters{Name: []string{"explicit"}},
++	})
++	require.Len(t, searchRes.Files, 2)
++
++	// Offset pagination works
++	page0 := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{Page: 0, PageSize: 2}})
++	page1 := listFor(alice, &ListArgs{Page: &inventory.PaginationArgs{Page: 1, PageSize: 2}})
++	require.Len(t, page0.Files, 2)
++	require.Len(t, page1.Files, 2)
++	require.Equal(t, 4, page0.Pagination.TotalItems)
++	require.NotEqual(t, page0.Files[0].DisplayName(), page1.Files[0].DisplayName())
++}
++
++func TestSharedWithMeNavigator_LinkMode(t *testing.T) {
++	ctx := context.Background()
++	client, fileClient, shareClient, encoder, _, _, bob, alice, _, bobRoot, _, settings :=
++		setupSharedWithMeFixture(t, setting.SharedWithMeModeLink)
++
++	readListPerm := permBoolStr(types.FilePermissionRead, types.FilePermissionList)
++	publicFile, err := client.File.Create().
++		SetName("publicFile.txt").
++		SetOwnerID(bob.ID).
++		SetParent(bobRoot).
++		SetType(int(types.FileTypeFile)).
++		SetSize(64).
++		Save(ctx)
++	require.NoError(t, err)
++
++	_, err = client.Share.Create().
++		SetUserID(bob.ID).
++		SetFileID(publicFile.ID).
++		SetProps(&types.ShareProps{
++			Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
++		}).
++		Save(ctx)
++	require.NoError(t, err)
++
++	aliceRoot, err := fileClient.Root(ctx, alice)
++	require.NoError(t, err)
++	_, err = client.File.Create().
++		SetName("savedShortcut.txt").
++		SetOwnerID(alice.ID).
++		SetParent(aliceRoot).
++		SetType(int(types.FileTypeFile)).
++		SetIsSymbolic(true).
++		Save(ctx)
++	require.NoError(t, err)
++
++	cfg := &setting.DBFS{MaxPageSize: 100}
++	nav := NewSharedWithMeNavigator(alice, fileClient, shareClient, settings, nil, cfg, encoder)
++	res, err := nav.Children(ctx, nil, &ListArgs{Page: &inventory.PaginationArgs{PageSize: 50}})
++	require.NoError(t, err)
++	require.Len(t, res.Files, 1)
++	require.Equal(t, "savedShortcut.txt", res.Files[0].DisplayName())
++}
+diff --git a/pkg/setting/provider.go b/pkg/setting/provider.go
+index dde89f8..5cfb847 100644
+--- a/pkg/setting/provider.go
++++ b/pkg/setting/provider.go
+@@ -245,6 +245,8 @@ type (
+ 		FilterEmailProviderRule(ctx context.Context) []string
+ 		// DisableSubAddressEmail returns true if sub-address email (+ address) is disabled.
+ 		DisableSubAddressEmail(ctx context.Context) bool
++		// SharedWithMeMode returns the mode for "shared with me" ("link" or "acl").
++		SharedWithMeMode(ctx context.Context) SharedWithMeMode
+ 	}
+ 	UseFirstSiteUrlCtxKey = struct{}
+ )
+@@ -899,6 +901,13 @@ func (s *settingProvider) DisableSubAddressEmail(ctx context.Context) bool {
+ 	return s.getBoolean(ctx, "disable_sub_address_email", false)
+ }
+ 
++func (s *settingProvider) SharedWithMeMode(ctx context.Context) SharedWithMeMode {
++	if strings.EqualFold(strings.TrimSpace(s.getString(ctx, "shared_with_me_mode", string(SharedWithMeModeLink))), string(SharedWithMeModeACL)) {
++		return SharedWithMeModeACL
++	}
++	return SharedWithMeModeLink
++}
++
+ func (s *settingProvider) ExposeUserEmail(ctx context.Context) bool {
+ 	return s.getBoolean(ctx, "expose_user_email", true)
+ }
+diff --git a/pkg/setting/types.go b/pkg/setting/types.go
+index 74cfbb9..3e6934c 100644
+--- a/pkg/setting/types.go
++++ b/pkg/setting/types.go
+@@ -31,6 +31,13 @@ const (
+ 	CaptchaCap       = CaptchaType("cap")
+ )
+ 
++type SharedWithMeMode string
++
++const (
++	SharedWithMeModeLink SharedWithMeMode = "link"
++	SharedWithMeModeACL  SharedWithMeMode = "acl"
++)
++
+ type ReCaptcha struct {
+ 	Key    string
+ 	Secret string
+diff --git a/service/admin/site.go b/service/admin/site.go
+index 2747e61..868b471 100644
+--- a/service/admin/site.go
++++ b/service/admin/site.go
+@@ -200,7 +200,7 @@ func (s *GetSettingService) GetSetting(c *gin.Context) (map[string]string, error
+ 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get settings", err)
+ 	}
+ 
+-	// Fill default values for queue_sha256_* if not yet persisted in DB.
++	// Fill default values for queue_sha256_* and shared_with_me_mode if not yet persisted in DB.
+ 	sha256Defaults := map[string]string{
+ 		"queue_sha256_worker_num":           "2",
+ 		"queue_sha256_max_execution":        "3600",
+@@ -208,6 +208,7 @@ func (s *GetSettingService) GetSetting(c *gin.Context) (map[string]string, error
+ 		"queue_sha256_backoff_max_duration": "300",
+ 		"queue_sha256_max_retry":            "2",
+ 		"queue_sha256_retry_delay":          "5",
++		"shared_with_me_mode":               string(setting.SharedWithMeModeLink),
+ 	}
+ 	for _, k := range s.Keys {
+ 		if defVal, ok := sha256Defaults[k]; ok {
+diff --git a/service/basic/site.go b/service/basic/site.go
+index 97e2322..2e0593a 100644
+--- a/service/basic/site.go
++++ b/service/basic/site.go
+@@ -58,6 +58,7 @@ type SiteConfig struct {
+ 	CustomProps          []types.CustomProps        `json:"custom_props,omitempty"`
+ 	ShowEncryptionStatus bool                       `json:"show_encryption_status,omitempty"`
+ 	FullTextSearch       bool                       `json:"full_text_search,omitempty"`
++	SharedWithMeMode     setting.SharedWithMeMode   `json:"shared_with_me_mode,omitempty"`
+ 
+ 	// Thumbnail section
+ 	ThumbExts []string `json:"thumb_exts,omitempty"`
+@@ -126,6 +127,7 @@ func (s *GetSettingService) GetSiteConfig(c *gin.Context) (*SiteConfig, error) {
+ 			CustomProps:          customProps,
+ 			ShowEncryptionStatus: showEncryptionStatus,
+ 			FullTextSearch:       settings.FTSEnabled(c),
++			SharedWithMeMode:     settings.SharedWithMeMode(c),
+ 		}, nil
+ 	case "emojis":
+ 		emojis := settings.EmojiPresets(c)
+-- 
+2.51.2.windows.1
+

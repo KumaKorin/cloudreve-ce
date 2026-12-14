@@ -1,0 +1,155 @@
+From d612538a65c9f6b2620d07191f6e463a611cb256 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Wed, 2 Dec 2026 00:15:03 +0800
+Subject: [PATCH] feat(admin): read-only admin browsing of user files; stop
+ admin bypass on shares
+
+- myNavigator: administrators may open other users' cloudreve://<uid>@my read-only (browse/preview/download/thumbnail); capabilities reduced to read-only set; Walk and folder summary allowed.
+- EvaluateSharePermission: remove admin full-permission bypass; only the share owner is full-permission.
+- shareNavigator.Root: compute root capabilities after the permission is evaluated so the frontend gets accurate capability flags.
+---
+ pkg/filemanager/fs/dbfs/dbfs.go            |  8 +++++
+ pkg/filemanager/fs/dbfs/my_navigator.go    | 34 ++++++++++++++++++++--
+ pkg/filemanager/fs/dbfs/permission.go      |  8 ++---
+ pkg/filemanager/fs/dbfs/share_navigator.go |  4 +--
+ 4 files changed, 46 insertions(+), 8 deletions(-)
+
+diff --git a/pkg/filemanager/fs/dbfs/dbfs.go b/pkg/filemanager/fs/dbfs/dbfs.go
+index 07a656b..6fc240e 100644
+--- a/pkg/filemanager/fs/dbfs/dbfs.go
++++ b/pkg/filemanager/fs/dbfs/dbfs.go
+@@ -483,6 +483,10 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
+ 			}
+ 		}
+ 
++		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
++			ctx = WithBypassOwnerCheck(ctx)
++		}
++
+ 		if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
+ 			return nil, fs.ErrOwnerOnly
+ 		}
+@@ -585,6 +589,10 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
+ 	}
+ 
+ 	// Require Read or List permission
++	if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
++		// Administrator browsing another user's files (read-only).
++		ctx = WithBypassOwnerCheck(ctx)
++	}
+ 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
+ 		return fs.ErrOwnerOnly
+ 	}
+diff --git a/pkg/filemanager/fs/dbfs/my_navigator.go b/pkg/filemanager/fs/dbfs/my_navigator.go
+index b607ba2..a72e404 100644
+--- a/pkg/filemanager/fs/dbfs/my_navigator.go
++++ b/pkg/filemanager/fs/dbfs/my_navigator.go
+@@ -42,6 +42,30 @@ type myNavigator struct {
+ 	root           *File
+ 	disableRecycle bool
+ 	persist        func()
++	// readOnly is true when an administrator is browsing another user's files.
++	readOnly bool
++}
++
++// myNavigatorReadOnlyCapability is the capability set exposed to administrators
++// browsing other users' files: browsing, previewing and downloading only.
++var myNavigatorReadOnlyCapability = func() *boolset.BooleanSet {
++	bs := &boolset.BooleanSet{}
++	boolset.Sets(map[NavigatorCapability]bool{
++		NavigatorCapabilityDownloadFile:  true,
++		NavigatorCapabilityListChildren:  true,
++		NavigatorCapabilityGenerateThumb: true,
++		NavigatorCapabilityLockFile:      true,
++		NavigatorCapabilityInfo:          true,
++		NavigatorCapabilityEnterFolder:   true,
++	}, bs)
++	return bs
++}()
++
++func (n *myNavigator) capability() *boolset.BooleanSet {
++	if n.readOnly {
++		return myNavigatorReadOnlyCapability
++	}
++	return myNavigatorCapability
+ }
+ 
+ func (n *myNavigator) Recycle() {
+@@ -65,6 +89,7 @@ func (n *myNavigator) RestoreState(s State) error {
+ 	n.disableRecycle = true
+ 	if state, ok := s.(*File); ok {
+ 		n.root = state
++		n.readOnly = state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID
+ 		return nil
+ 	}
+ 
+@@ -83,7 +108,12 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
+ 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("invalid user id"))
+ 		}
+ 		if fsUid != n.user.ID {
+-			return nil, ErrPermissionDenied
++			// Only administrators may browse other users' files, read-only.
++			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
++			if !isAdmin {
++				return nil, ErrPermissionDenied
++			}
++			n.readOnly = true
+ 		}
+ 
+ 		ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
+@@ -135,7 +165,7 @@ func (n *myNavigator) walkNext(ctx context.Context, root *File, next string, isL
+ 
+ func (n *myNavigator) Capabilities(isSearching bool) *fs.NavigatorProps {
+ 	res := &fs.NavigatorProps{
+-		Capability:            myNavigatorCapability,
++		Capability:            n.capability(),
+ 		OrderDirectionOptions: fullOrderDirectionOption,
+ 		OrderByOptions:        fullOrderByOption,
+ 		MaxPageSize:           n.config.MaxPageSize,
+diff --git a/pkg/filemanager/fs/dbfs/permission.go b/pkg/filemanager/fs/dbfs/permission.go
+index 172c455..682051d 100644
+--- a/pkg/filemanager/fs/dbfs/permission.go
++++ b/pkg/filemanager/fs/dbfs/permission.go
+@@ -34,13 +34,13 @@ func FullSharePermission() string {
+ 
+ // EvaluateSharePermission calculates the effective FilePermission base64 string for a given requester on a share.
+ func EvaluateSharePermission(setting *types.PermissionSettingReq, requester *ent.User, owner *ent.User, encoder hashid.Encoder) string {
+-	// If requester is owner, or is admin, grant full permissions
++	// The owner always has full permissions.
+ 	if requester != nil && owner != nil && requester.ID == owner.ID {
+ 		return FullSharePermission()
+ 	}
+-	if requester != nil && requester.Edges.Group != nil && requester.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+-		return FullSharePermission()
+-	}
++	// Administrators are intentionally NOT special-cased: they must obey the
++	// share's permission settings like any other requester. Admins browse user
++	// files through the user's "my" file system instead.
+ 
+ 	if setting == nil {
+ 		return DefaultSharePermission()
+diff --git a/pkg/filemanager/fs/dbfs/share_navigator.go b/pkg/filemanager/fs/dbfs/share_navigator.go
+index e306180..f8755ef 100644
+--- a/pkg/filemanager/fs/dbfs/share_navigator.go
++++ b/pkg/filemanager/fs/dbfs/share_navigator.go
+@@ -155,7 +155,6 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error)
+ 	n.shareRoot.OwnerModel = n.owner
+ 	n.shareRoot.IsUserRoot = true
+ 	n.shareRoot.disableView = (share.Props == nil || !share.Props.ShareView) && n.user.ID != n.owner.ID
+-	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
+ 
+ 	// Check if any ancestors is deleted
+ 	if ownerRoot.Name() != inventory.RootFolderName {
+@@ -188,7 +187,8 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error)
+ 	}
+ 	n.evaluatedPerm = EvaluateSharePermission(permSetting, n.user, n.owner, n.hasher)
+ 	n.shareRoot.PermissionStr = n.evaluatedPerm
+-
++	// Capabilities depend on the evaluated permission, so compute them only now.
++	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
+ 	return n.shareRoot, nil
+ }
+ 
+-- 
+2.51.2.windows.1
+

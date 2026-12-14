@@ -52,6 +52,7 @@ export interface SiteConfig {
   thumb_exts?: string[];
   show_encryption_status?: boolean;
   full_text_search?: boolean;
+  shared_with_me_mode?: string;
 }
 
 export interface CaptchaResponse {
@@ -63,6 +64,7 @@ export interface CustomNavItem {
   name: string;
   url: string;
   icon: string;
+  group_ids?: number[];
 }
 
 export interface CustomHTML {

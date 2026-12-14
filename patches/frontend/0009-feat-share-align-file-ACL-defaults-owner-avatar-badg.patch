@@ -1,0 +1,112 @@
+From 91689e7fc83c4f51dea24a9a26250da5b93bfc0c Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Mon, 14 Dec 2026 09:05:26 +0800
+Subject: [PATCH] feat(share): align file-ACL defaults, owner avatar badge, and
+ shared-with-me description
+
+---
+ public/locales/en-US/dashboard.json           |  2 +-
+ public/locales/zh-CN/dashboard.json           |  2 +-
+ public/locales/zh-TW/dashboard.json           |  2 +-
+ .../FileManager/Dialogs/SetPermission.tsx     | 23 +++++++++++++++++--
+ .../FileManager/Explorer/FileIcon.tsx         |  2 +-
+ 5 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/public/locales/en-US/dashboard.json b/public/locales/en-US/dashboard.json
+index 0581385..919d622 100644
+--- a/public/locales/en-US/dashboard.json
++++ b/public/locales/en-US/dashboard.json
+@@ -842,7 +842,7 @@
+     "sharedWithMeMode": "Shared with me mode",
+     "sharedWithMeLinkMode": "Link-based",
+     "sharedWithMeAclMode": "ACL-based",
+-    "sharedWithMeAclDes": "Link-based mode only shows share shortcuts saved in user files. ACL-based mode lists every valid share link the current user's ACL can access, including links shared with Everyone.",
++    "sharedWithMeAclDes": "Link-based mode only shows share shortcuts saved in user files. ACL-based mode lists files and folders explicitly shared with the current user (specific user, user group, or same group) via file permission settings.",
+     "ssoIconDes": "<0>Iconify</0> icon name or image URL, leave empty to use default icon."
+   },
+   "giftCodes": {
+diff --git a/public/locales/zh-CN/dashboard.json b/public/locales/zh-CN/dashboard.json
+index 7df7277..6e301a6 100644
+--- a/public/locales/zh-CN/dashboard.json
++++ b/public/locales/zh-CN/dashboard.json
+@@ -842,7 +842,7 @@
+     "sharedWithMeMode": "「与我共享」模式",
+     "sharedWithMeLinkMode": "基于链接",
+     "sharedWithMeAclMode": "基于权限",
+-    "sharedWithMeAclDes": "基于链接模式只展示保存在用户文件中的分享快捷方式。基于权限模式会列出当前用户通过权限设置可访问的所有有效分享链接，包括共享给所有人的链接。",
++    "sharedWithMeAclDes": "基于链接模式只展示保存在用户文件中的分享快捷方式。基于权限模式会列出其他用户通过文件「设置权限」显式授权给当前用户（指定用户、指定用户组或同组）的文件与目录。",
+     "ssoIconDes": "<0>Iconify</0> 图标名称或图像 URL，留空使用默认图标。"
+   },
+   "giftCodes": {
+diff --git a/public/locales/zh-TW/dashboard.json b/public/locales/zh-TW/dashboard.json
+index f958f79..c45e466 100644
+--- a/public/locales/zh-TW/dashboard.json
++++ b/public/locales/zh-TW/dashboard.json
+@@ -839,7 +839,7 @@
+     "sharedWithMeMode": "「與我共享」模式",
+     "sharedWithMeLinkMode": "基於連結",
+     "sharedWithMeAclMode": "基於權限",
+-    "sharedWithMeAclDes": "基於連結模式只展示儲存在使用者檔案中的分享捷徑。基於權限模式會列出目前使用者透過權限設定可存取的所有有效分享連結，包括分享給所有人的連結。",
++    "sharedWithMeAclDes": "基於連結模式只展示儲存在使用者檔案中的分享捷徑。基於權限模式會列出其他使用者透過檔案「設定權限」明確授權給目前使用者（指定使用者、指定使用者群組或同群組）的檔案與目錄。",
+     "ssoIconDes": "<0>Iconify</0> 圖示名稱或圖像 URL，留空使用預設圖示。"
+   },
+   "giftCodes": {
+diff --git a/src/component/FileManager/Dialogs/SetPermission.tsx b/src/component/FileManager/Dialogs/SetPermission.tsx
+index eff74a5..ddfe351 100644
+--- a/src/component/FileManager/Dialogs/SetPermission.tsx
++++ b/src/component/FileManager/Dialogs/SetPermission.tsx
+@@ -1,6 +1,6 @@
+ import { Box, DialogContent, IconButton, Tooltip, Typography } from "@mui/material";
+ import { TFunction } from "i18next";
+-import React, { useCallback, useEffect, useState } from "react";
++import React, { useCallback, useEffect, useMemo, useState } from "react";
+ import { useTranslation } from "react-i18next";
+ import { CSSTransition, SwitchTransition } from "react-transition-group";
+ import { getAllGroups, getFileInfo, sendClearPermission, sendSetPermission } from "../../../api/api.ts";
+@@ -208,10 +208,29 @@ export const preparePermissionSetting = async (
+   }
+ };
+ 
++const useDefaultFilePermissionSetting = (t: TFunction) => {
++  const base = useDefaultPermissionSetting(t);
++  return useMemo(
++    () =>
++      base.map((item) => ({
++        ...item,
++        permission: {
++          list: false,
++          read: false,
++          update: false,
++          create: false,
++          delete: false,
++          share: false,
++        },
++      })),
++    [base],
++  );
++};
++
+ const SetPermission = () => {
+   const { t } = useTranslation();
+   const dispatch = useAppDispatch();
+-  const defaultPermissionSetting = useDefaultPermissionSetting(t);
++  const defaultPermissionSetting = useDefaultFilePermissionSetting(t);
+ 
+   const [loading, setLoading] = useState(false);
+   const [introLoading, setIntroLoading] = useState(true);
+diff --git a/src/component/FileManager/Explorer/FileIcon.tsx b/src/component/FileManager/Explorer/FileIcon.tsx
+index a1e68cd..556654c 100644
+--- a/src/component/FileManager/Explorer/FileIcon.tsx
++++ b/src/component/FileManager/Explorer/FileIcon.tsx
+@@ -75,7 +75,7 @@ const FileIcon = memo(
+     }, [file, iconColor, iconProps, notLoaded]);
+     const badgeContent = useMemo(() => {
+       const avatarSize = variantAvatarSize[variant];
+-      if (file?.metadata?.[Metadata.share_redirect]) {
++      if (file?.metadata?.[Metadata.share_redirect] || file?.metadata?.[Metadata.share_owner]) {
+         return (
+           <UserAvatar
+             overwriteTextSize
+-- 
+2.51.2.windows.1
+

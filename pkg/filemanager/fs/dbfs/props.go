@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
@@ -24,13 +23,23 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
 		return fmt.Errorf("failed to get target file: %w", err)
 	}
 
-	if target.OwnerID() != f.user.ID && !f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+	if props.Permissions == nil {
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionUpdate) {
+				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
+			}
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+	}
+
+	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok &&
+		target.OwnerID() != f.user.ID && !f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
 		return fs.ErrOwnerOnly.WithError(fmt.Errorf("only file owner can modify file props"))
 	}
 
 	// Lock target
 	lr := &LockByPath{target.Uri(true), target, target.Type(), ""}
-	ls, err := f.acquireByPath(ctx, -1, f.user, true, fs.LockApp(fs.ApplicationUpdateMetadata), lr)
+	ls, err := f.acquireByPath(WithBypassOwnerCheck(ctx), -1, f.user, true, fs.LockApp(fs.ApplicationUpdateMetadata), lr)
 	defer func() { _ = f.Release(ctx, ls) }()
 	if err != nil {
 		return err
@@ -81,13 +90,11 @@ func (f *DBFS) PatchMetadata(ctx context.Context, path []*fs.URI, metas ...fs.Me
 		}
 
 		fileCtx := ctx
-		if p.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok {
-				if !sn.HasPermission(types.FilePermissionUpdate) {
-					return fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission in share"))
-				}
-				fileCtx = WithBypassOwnerCheck(ctx)
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+			if !an.HasPermission(types.FilePermissionUpdate) {
+				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
 			}
+			fileCtx = WithBypassOwnerCheck(ctx)
 		}
 
 		// Require Update permission
@@ -111,7 +118,7 @@ func (f *DBFS) PatchMetadata(ctx context.Context, path []*fs.URI, metas ...fs.Me
 	lockTargets := lo.Map(targets, func(value *File, key int) *LockByPath {
 		return &LockByPath{value.Uri(true), value, value.Type(), ""}
 	})
-	ls, err := f.acquireByPath(ctx, -1, f.user, true, fs.LockApp(fs.ApplicationUpdateMetadata), lockTargets...)
+	ls, err := f.acquireByPath(WithBypassOwnerCheck(ctx), -1, f.user, true, fs.LockApp(fs.ApplicationUpdateMetadata), lockTargets...)
 	defer func() { _ = f.Release(ctx, ls) }()
 	if err != nil {
 		return err

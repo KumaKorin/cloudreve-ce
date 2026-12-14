@@ -57,6 +57,7 @@ type (
 		share           *ent.Share
 		owner           *ent.User
 		evaluatedPerm   string
+		evaluatedPermBs *boolset.BooleanSet // cached parsed boolset; invalidated on RestoreState
 		disableRecycle  bool
 		persist         func()
 	}
@@ -94,6 +95,7 @@ func (n *shareNavigator) RestoreState(s State) error {
 		n.share = state.Share
 		n.owner = state.Owner
 		n.evaluatedPerm = state.EvaluatedPerm
+		n.evaluatedPermBs = nil // invalidate cache when restoring state
 		return nil
 	}
 
@@ -153,7 +155,6 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error) 
 	n.shareRoot.OwnerModel = n.owner
 	n.shareRoot.IsUserRoot = true
 	n.shareRoot.disableView = (share.Props == nil || !share.Props.ShareView) && n.user.ID != n.owner.ID
-	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
 
 	// Check if any ancestors is deleted
 	if ownerRoot.Name() != inventory.RootFolderName {
@@ -186,7 +187,8 @@ func (n *shareNavigator) Root(ctx context.Context, path *fs.URI) (*File, error) 
 	}
 	n.evaluatedPerm = EvaluateSharePermission(permSetting, n.user, n.owner, n.hasher)
 	n.shareRoot.PermissionStr = n.evaluatedPerm
-
+	// Capabilities depend on the evaluated permission, so compute them only now.
+	n.shareRoot.CapabilitiesBs = n.Capabilities(false).Capability
 	return n.shareRoot, nil
 }
 
@@ -200,23 +202,31 @@ func (n *shareNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 		n.shareRoot = root
 	}
 
-	current, lastAncestor := n.shareRoot, n.shareRoot
 	elements := path.Elements()
 
-	// If target is root of single file share, the root itself is the target.
-	if len(elements) == 1 && n.singleFileShare {
+	if n.singleFileShare {
+		if len(elements) == 0 {
+			return n.shareRoot, nil
+		}
+
+		// The root is the owner's parent folder, not an authorized subtree.
+		if len(elements) != 1 {
+			return nil, fs.ErrPathNotExist
+		}
+
 		file, err := n.latestSharedSingleFile(ctx)
 		if err != nil {
 			return nil, err
 		}
 
-		if len(elements) == 1 && file.Name() != elements[0] {
+		if file.Name() != elements[0] {
 			return nil, fs.ErrPathNotExist
 		}
 
 		return file, nil
 	}
 
+	current, lastAncestor := n.shareRoot, n.shareRoot
 	var err error
 	for index, element := range elements {
 		lastAncestor = current
@@ -284,15 +294,23 @@ func (n *shareNavigator) latestSharedSingleFile(ctx context.Context) (*File, err
 	return nil, fs.ErrPathNotExist
 }
 
+func (n *shareNavigator) IsACLControlled() bool {
+	return true
+}
+
 func (n *shareNavigator) HasPermission(perm types.FilePermission) bool {
 	if n.evaluatedPerm == "" {
 		return false
 	}
-	bs, err := boolset.FromString(n.evaluatedPerm)
-	if err != nil || bs == nil {
-		return false
+	// Use cached parsed boolset to avoid repeated string parsing.
+	if n.evaluatedPermBs == nil {
+		bs, err := boolset.FromString(n.evaluatedPerm)
+		if err != nil || bs == nil {
+			return false
+		}
+		n.evaluatedPermBs = bs
 	}
-	return bs.Enabled(int(perm))
+	return n.evaluatedPermBs.Enabled(int(perm))
 }
 
 func (n *shareNavigator) EvaluatedPerm() string {
@@ -300,8 +318,67 @@ func (n *shareNavigator) EvaluatedPerm() string {
 }
 
 func (n *shareNavigator) Capabilities(isSearching bool) *fs.NavigatorProps {
+	// Build a dynamic capability set based on evaluated permissions so the
+	// frontend receives accurate capability flags per-user instead of the
+	// global static set.
+	// When evaluatedPerm is empty (navigator not yet initialized / state not
+	// yet restored), fall back to the static full set so that getNavigator's
+	// capability pre-check still passes.
+	cap := &boolset.BooleanSet{}
+	if n.evaluatedPerm == "" {
+		// Not yet initialised – use the static set for the routing check.
+		cap = shareNavigatorCapability
+	} else {
+		// Capabilities that are always available on a share (read-only baseline)
+		boolset.Sets(map[NavigatorCapability]bool{
+			NavigatorCapabilityLockFile:    true,
+			NavigatorCapabilityInfo:        true,
+			NavigatorCapabilityEnterFolder: true,
+		}, cap)
+
+		if n.HasPermission(types.FilePermissionList) || n.HasPermission(types.FilePermissionRead) {
+			boolset.Set(NavigatorCapabilityListChildren, true, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionRead) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityDownloadFile:  true,
+				NavigatorCapabilityGenerateThumb: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionUpdate) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityRenameFile:     true,
+				NavigatorCapabilityModifyProps:    true,
+				NavigatorCapabilityUpdateMetadata: true,
+				NavigatorCapabilityVersionControl: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionCreate) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityCreateFile:  true,
+				NavigatorCapabilityUploadFile:  true,
+				NavigatorCapabilityMoveToShare: true,
+				NavigatorCapabilityCopyToShare: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionDelete) {
+			boolset.Sets(map[NavigatorCapability]bool{
+				NavigatorCapabilityDeleteFile: true,
+				NavigatorCapabilitySoftDelete: true,
+			}, cap)
+		}
+
+		if n.HasPermission(types.FilePermissionShare) {
+			boolset.Set(NavigatorCapabilityShare, true, cap)
+		}
+	}
+
 	res := &fs.NavigatorProps{
-		Capability:            shareNavigatorCapability,
+		Capability:            cap,
 		OrderDirectionOptions: fullOrderDirectionOption,
 		OrderByOptions:        fullOrderByOption,
 		MaxPageSize:           n.config.MaxPageSize,

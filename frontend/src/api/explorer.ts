@@ -72,6 +72,8 @@ export interface Entity {
   size: number;
   created_by?: User;
   encrypted_with?: EncryptionCipher;
+  sha256?: string;
+  sha1?: string;
 }
 
 export interface Share {
@@ -96,6 +98,7 @@ export interface Share {
   source_uri?: string;
   password?: string;
   show_readme?: boolean;
+  note?: string;
 }
 
 export enum PolicyType {
@@ -347,6 +350,7 @@ export interface ShareCreateService {
   permissions?: PermissionSettingReq;
   share_view?: boolean;
   show_readme?: boolean;
+  note?: string;
 }
 
 export interface CreateFileService {

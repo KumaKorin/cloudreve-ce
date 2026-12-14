@@ -127,6 +127,7 @@ export enum ListTaskCategory {
 export enum TaskType {
   create_archive = "create_archive",
   extract_archive = "extract_archive",
+  relocate = "relocate",
   remote_download = "remote_download",
   media_metadata = "media_meta",
   entity_recycle_routine = "entity_recycle_routine",

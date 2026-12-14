@@ -27,6 +27,7 @@ func GetQueueMetrics(c *gin.Context) ([]QueueMetric, error) {
 	ioIntense := dep.IoIntenseQueue(c)
 	remoteDownload := dep.RemoteDownloadQueue(c)
 	thumb := dep.ThumbQueue(c)
+	sha256Queue := dep.SHA256Queue(c)
 
 	res = append(res, QueueMetric{
 		Name:            setting.QueueTypeMediaMeta,
@@ -67,6 +68,14 @@ func GetQueueMetrics(c *gin.Context) ([]QueueMetric, error) {
 		FailureTasks:    thumb.FailureTasks(),
 		SubmittedTasks:  thumb.SubmittedTasks(),
 		SuspendingTasks: thumb.SuspendingTasks(),
+	})
+	res = append(res, QueueMetric{
+		Name:            setting.QueueTypeSHA256,
+		BusyWorkers:     sha256Queue.BusyWorkers(),
+		SuccessTasks:    sha256Queue.SuccessTasks(),
+		FailureTasks:    sha256Queue.FailureTasks(),
+		SubmittedTasks:  sha256Queue.SubmittedTasks(),
+		SuspendingTasks: sha256Queue.SuspendingTasks(),
 	})
 
 	return res, nil

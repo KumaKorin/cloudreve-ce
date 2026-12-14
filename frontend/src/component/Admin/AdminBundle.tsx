@@ -1,3 +1,4 @@
+import DuplicateEntitySetting from "./Entity/DuplicateEntitySetting";
 import EntitySetting from "./Entity/EntitySetting";
 import FileSetting from "./File/FileSetting";
 import FileSystem from "./FileSystem/Filesystem";
@@ -17,6 +18,7 @@ import TaskList from "./Task/TaskList";
 import UserSetting from "./User/UserSetting";
 
 export {
+  DuplicateEntitySetting,
   EditGroup,
   EditNode,
   EditOAuthClient,

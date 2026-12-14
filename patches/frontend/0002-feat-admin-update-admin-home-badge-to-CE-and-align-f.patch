@@ -1,7 +1,7 @@
-From f9937b7eac4d1a720f1cdf58c2fb74ef219501cd Mon Sep 17 00:00:00 2001
+From 37edf7c43e682c639b76612cb5ff4605284e84d9 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
 Date: Thu, 15 Oct 2026 21:48:33 +0800
-Subject: [PATCH 2/2] feat(admin): update admin home badge to CE and align
+Subject: [PATCH 2/7] feat(admin): update admin home badge to CE and align
  frontend package version
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 2/2] feat(admin): update admin home badge to CE and align
  2 files changed, 4 insertions(+), 4 deletions(-)
 
 diff --git a/package.json b/package.json
-index da46e13..3713dc5 100644
+index 5c02476..86a710f 100644
 --- a/package.json
 +++ b/package.json
 @@ -1,7 +1,7 @@
@@ -19,7 +19,7 @@ index da46e13..3713dc5 100644
 +  "name": "cloudreve-frontend-pro",
    "private": true,
 -  "version": "4.0.0-next",
-+  "version": "4.19.1",
++  "version": "4.20.0",
    "type": "module",
    "scripts": {
      "dev": "vite",
@@ -39,5 +39,5 @@ index f9ae8cc..ffad5b1 100644
                    </Typography>
                    <Typography variant={"subtitle2"} color={"text.secondary"}>
 -- 
-2.52.0.windows.1
+2.51.2.windows.1
 

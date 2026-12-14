@@ -1,6 +1,6 @@
 import { Box, DialogContent, IconButton, Tooltip, Typography } from "@mui/material";
 import { TFunction } from "i18next";
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { CSSTransition, SwitchTransition } from "react-transition-group";
 import { getAllGroups, getFileInfo, sendClearPermission, sendSetPermission } from "../../../api/api.ts";
@@ -208,10 +208,29 @@ export const preparePermissionSetting = async (
   }
 };
 
+const useDefaultFilePermissionSetting = (t: TFunction) => {
+  const base = useDefaultPermissionSetting(t);
+  return useMemo(
+    () =>
+      base.map((item) => ({
+        ...item,
+        permission: {
+          list: false,
+          read: false,
+          update: false,
+          create: false,
+          delete: false,
+          share: false,
+        },
+      })),
+    [base],
+  );
+};
+
 const SetPermission = () => {
   const { t } = useTranslation();
   const dispatch = useAppDispatch();
-  const defaultPermissionSetting = useDefaultPermissionSetting(t);
+  const defaultPermissionSetting = useDefaultFilePermissionSetting(t);
 
   const [loading, setLoading] = useState(false);
   const [introLoading, setIntroLoading] = useState(true);

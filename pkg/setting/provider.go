@@ -245,6 +245,8 @@ type (
 		FilterEmailProviderRule(ctx context.Context) []string
 		// DisableSubAddressEmail returns true if sub-address email (+ address) is disabled.
 		DisableSubAddressEmail(ctx context.Context) bool
+		// SharedWithMeMode returns the mode for "shared with me" ("link" or "acl").
+		SharedWithMeMode(ctx context.Context) SharedWithMeMode
 	}
 	UseFirstSiteUrlCtxKey = struct{}
 )
@@ -668,12 +670,24 @@ func (s *settingProvider) FTSChunkSize(ctx context.Context) int {
 
 func (s *settingProvider) Queue(ctx context.Context, queueType QueueType) *QueueSetting {
 	queueTypeStr := string(queueType)
+	defaultWorkerNum := 15
+	defaultMaxExecution := 86400
+	defaultBackoffFactor := float64(4)
+	defaultBackoffMaxDuration := 3600
+	defaultMaxRetry := 5
+	if queueType == QueueTypeSHA256 {
+		defaultWorkerNum = 2
+		defaultMaxExecution = 3600
+		defaultBackoffFactor = 2
+		defaultBackoffMaxDuration = 300
+		defaultMaxRetry = 2
+	}
 	return &QueueSetting{
-		WorkerNum:          s.getInt(ctx, "queue_"+queueTypeStr+"_worker_num", 15),
-		MaxExecution:       time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_max_execution", 86400)) * time.Second,
-		BackoffFactor:      s.getFloat64(ctx, "queue_"+queueTypeStr+"_backoff_factor", 4),
-		BackoffMaxDuration: time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_backoff_max_duration", 3600)) * time.Second,
-		MaxRetry:           s.getInt(ctx, "queue_"+queueTypeStr+"_max_retry", 5),
+		WorkerNum:          s.getInt(ctx, "queue_"+queueTypeStr+"_worker_num", defaultWorkerNum),
+		MaxExecution:       time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_max_execution", defaultMaxExecution)) * time.Second,
+		BackoffFactor:      s.getFloat64(ctx, "queue_"+queueTypeStr+"_backoff_factor", defaultBackoffFactor),
+		BackoffMaxDuration: time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_backoff_max_duration", defaultBackoffMaxDuration)) * time.Second,
+		MaxRetry:           s.getInt(ctx, "queue_"+queueTypeStr+"_max_retry", defaultMaxRetry),
 		RetryDelay:         time.Duration(s.getInt(ctx, "queue_"+queueTypeStr+"_retry_delay", 5)) * time.Second,
 	}
 }
@@ -885,6 +899,13 @@ func (s *settingProvider) FilterEmailProviderRule(ctx context.Context) []string 
 
 func (s *settingProvider) DisableSubAddressEmail(ctx context.Context) bool {
 	return s.getBoolean(ctx, "disable_sub_address_email", false)
+}
+
+func (s *settingProvider) SharedWithMeMode(ctx context.Context) SharedWithMeMode {
+	if strings.EqualFold(strings.TrimSpace(s.getString(ctx, "shared_with_me_mode", string(SharedWithMeModeLink))), string(SharedWithMeModeACL)) {
+		return SharedWithMeModeACL
+	}
+	return SharedWithMeModeLink
 }
 
 func (s *settingProvider) ExposeUserEmail(ctx context.Context) bool {

@@ -13,7 +13,7 @@ import {
 } from "../../../api/explorer.ts";
 import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
 import SessionManager from "../../../session/index.ts";
-import { sizeToString } from "../../../util";
+import { copyToClipboard, sizeToString } from "../../../util";
 import CrUri from "../../../util/uri.ts";
 import TimeBadge from "../../Common/TimeBadge.tsx";
 import ShieldDismiss from "../../Icons/ShieldDismiss.tsx";
@@ -353,6 +353,57 @@ const BasicInfo = ({ target }: BasicInfoProps) => {
           {showEncryptionStatus && encryptionStatus && (
             <InfoRow title={t("application:fileManager.encryption")} content={encryptionStatus} />
           )}
+          {(() => {
+            const entities = target.extended_info?.entities;
+            const primary =
+              entities?.find((e) => e.id === target.primary_entity) ??
+              entities?.find((e) => e.sha256 || e.sha1);
+            if (!primary || (!primary.sha256 && !primary.sha1)) return null;
+            return (
+              <>
+                {primary.sha256 && (
+                  <InfoRow
+                    title="SHA-256"
+                    content={
+                      <Tooltip title={`${primary.sha256} (${t("application:fileManager.copyToClipboard")})`}>
+                        <Link
+                          href="#"
+                          underline="hover"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            copyToClipboard(primary.sha256!);
+                          }}
+                          sx={{ fontFamily: "monospace", fontSize: "0.75rem", wordBreak: "break-all" }}
+                        >
+                          {`${primary.sha256.slice(0, 12)}...${primary.sha256.slice(-8)}`}
+                        </Link>
+                      </Tooltip>
+                    }
+                  />
+                )}
+                {primary.sha1 && (
+                  <InfoRow
+                    title="SHA-1"
+                    content={
+                      <Tooltip title={`${primary.sha1} (${t("application:fileManager.copyToClipboard")})`}>
+                        <Link
+                          href="#"
+                          underline="hover"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            copyToClipboard(primary.sha1!);
+                          }}
+                          sx={{ fontFamily: "monospace", fontSize: "0.75rem", wordBreak: "break-all" }}
+                        >
+                          {`${primary.sha1.slice(0, 12)}...${primary.sha1.slice(-8)}`}
+                        </Link>
+                      </Tooltip>
+                    }
+                  />
+                )}
+              </>
+            );
+          })()}
           {ftsEnabled && (
             <InfoRow
               title={t("application:fileManager.ftsStatus")}

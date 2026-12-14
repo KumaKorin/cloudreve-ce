@@ -1,19 +1,25 @@
 import {
+  Box,
+  Button,
   Collapse,
   FormControl,
   FormControlLabel,
   InputAdornment,
+  LinearProgress,
   Link,
   MenuItem,
+  Stack,
   Switch,
   Typography,
 } from "@mui/material";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
-import { StoragePolicy } from "../../../../../api/dashboard";
+import { getPolicySHA256BackfillStatus, triggerPolicySHA256Backfill } from "../../../../../api/api";
+import { SHA256BackfillStatus, StoragePolicy } from "../../../../../api/dashboard";
 import { PolicyType } from "../../../../../api/explorer";
+import { useAppDispatch } from "../../../../../redux/hooks";
 import SizeInput, { StyleOutlinedSelect } from "../../../../Common/SizeInput";
-import { DenseFilledTextField } from "../../../../Common/StyledComponents";
+import { DenseFilledTextField, SecondaryButton } from "../../../../Common/StyledComponents";
 import SettingForm from "../../../../Pages/Setting/SettingForm";
 import MagicVarDialog from "../../../Common/MagicVarDialog";
 import { NoMarginHelperText, SettingSection, SettingSectionContent } from "../../../Settings/Settings";
@@ -24,9 +30,12 @@ import { fileMagicVars, pathMagicVars } from "./magicVars";
 
 const StorageAndUploadSection = () => {
   const { t } = useTranslation("dashboard");
+  const dispatch = useAppDispatch();
   const { values, setPolicy, formRef } = useContext(StoragePolicySettingContext);
   const [magicVarDialogOpen, setMagicVarDialogOpen] = useState(false);
   const [dialogType, setDialogType] = useState<"path" | "file">("path");
+  const [backfillStatus, setBackfillStatus] = useState<SHA256BackfillStatus | null>(null);
+  const [backfillLoading, setBackfillLoading] = useState(false);
 
   const fileNameInputRef = useRef<HTMLInputElement>(null);
 
@@ -224,6 +233,56 @@ const StorageAndUploadSection = () => {
     },
     [setPolicy],
   );
+
+  const onSaveSHA256Change = useCallback(
+    (e: React.ChangeEvent<HTMLInputElement>) => {
+      setPolicy((p: StoragePolicy) => ({
+        ...p,
+        settings: { ...p.settings, save_sha256: e.target.checked ? true : undefined },
+      }));
+    },
+    [setPolicy],
+  );
+
+  useEffect(() => {
+    if (!values.id) return;
+    let active = true;
+    dispatch(getPolicySHA256BackfillStatus(values.id))
+      .then((res) => {
+        if (active) setBackfillStatus(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [values.id, dispatch]);
+
+  useEffect(() => {
+    if (!values.id || backfillStatus?.status !== "running") return;
+    const timer = window.setInterval(() => {
+      dispatch(getPolicySHA256BackfillStatus(values.id))
+        .then((res) => setBackfillStatus(res))
+        .catch(() => {});
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [values.id, backfillStatus?.status, dispatch]);
+
+  const handleBackfillAction = useCallback(
+    (action: "start" | "cancel") => {
+      if (!values.id) return;
+      setBackfillLoading(true);
+      dispatch(triggerPolicySHA256Backfill(values.id, action))
+        .then((res) => setBackfillStatus(res))
+        .finally(() => setBackfillLoading(false));
+    },
+    [values.id, dispatch],
+  );
+
+  const backfillDoneCount = (backfillStatus?.processed ?? 0) + (backfillStatus?.skipped ?? 0) + (backfillStatus?.failed ?? 0);
+  const backfillPercent =
+    backfillStatus && backfillStatus.total > 0
+      ? Math.min(100, Math.round((backfillDoneCount / backfillStatus.total) * 100))
+      : 0;
 
   return (
     <SettingSection>
@@ -425,6 +484,62 @@ const StorageAndUploadSection = () => {
             </SettingForm>
           </>
         )}
+        <SettingForm lgWidth={5}>
+          <FormControl fullWidth>
+            <FormControlLabel
+              control={<Switch checked={values.settings?.save_sha256 ?? false} onChange={onSaveSHA256Change} />}
+              label={t("policy.saveSHA256")}
+            />
+            <NoMarginHelperText>{t("policy.saveSHA256Des")}</NoMarginHelperText>
+          </FormControl>
+          {values.id > 0 && (
+            <Box sx={{ mt: 1.5 }}>
+              <Stack direction="row" spacing={1} alignItems="center">
+                {backfillStatus?.status !== "running" ? (
+                  <SecondaryButton
+                    size="small"
+                    variant="contained"
+                    disabled={backfillLoading}
+                    onClick={() => handleBackfillAction("start")}
+                  >
+                    {t("policy.backfillSHA256")}
+                  </SecondaryButton>
+                ) : (
+                  <Button
+                    size="small"
+                    color="error"
+                    variant="outlined"
+                    disabled={backfillLoading}
+                    onClick={() => handleBackfillAction("cancel")}
+                  >
+                    {t("policy.cancelBackfillSHA256")}
+                  </Button>
+                )}
+              </Stack>
+              {backfillStatus && backfillStatus.status !== "idle" && (
+                <Box sx={{ mt: 1 }}>
+                  {backfillStatus.status === "running" && (
+                    <LinearProgress variant="determinate" value={backfillPercent} sx={{ mb: 0.5, borderRadius: 1 }} />
+                  )}
+                  <Typography variant="caption" color="text.secondary" display="block">
+                    {t("policy.backfillSHA256Progress", {
+                      status: t(`policy.backfillStatus_${backfillStatus.status}`),
+                      processed: backfillStatus.processed,
+                      skipped: backfillStatus.skipped,
+                      failed: backfillStatus.failed,
+                      total: backfillStatus.total,
+                    })}
+                  </Typography>
+                  {backfillStatus.last_error && (
+                    <Typography variant="caption" color="error" display="block">
+                      {backfillStatus.last_error}
+                    </Typography>
+                  )}
+                </Box>
+              )}
+            </Box>
+          )}
+        </SettingForm>
       </SettingSectionContent>
       <MagicVarDialog
         open={magicVarDialogOpen}

@@ -125,6 +125,7 @@ type (
 		Expire          *time.Time
 		ShareView       bool
 		ShowReadMe      bool
+		Note            string
 		Permissions     *types.PermissionSettingReq
 	}
 

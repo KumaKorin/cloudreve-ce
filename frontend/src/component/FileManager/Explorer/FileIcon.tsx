@@ -75,7 +75,7 @@ const FileIcon = memo(
     }, [file, iconColor, iconProps, notLoaded]);
     const badgeContent = useMemo(() => {
       const avatarSize = variantAvatarSize[variant];
-      if (file?.metadata?.[Metadata.share_redirect]) {
+      if (file?.metadata?.[Metadata.share_redirect] || file?.metadata?.[Metadata.share_owner]) {
         return (
           <UserAvatar
             overwriteTextSize

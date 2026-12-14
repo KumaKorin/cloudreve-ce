@@ -210,6 +210,11 @@ var (
 			Img:  "/static/img/viewers/excalidraw.svg",
 			Exts: []string{"excalidraw"},
 		},
+		{
+			Exts:  []string{"glb", "gltf", "fbx", "obj", "stl", "ply"},
+			Color: "#7e57c2",
+			Icon:  "model3d",
+		},
 	}
 
 	defaultFileViewers = []types.ViewerGroup{
@@ -337,6 +342,13 @@ var (
 					RequiredGroupPermission: []types.GroupPermission{
 						types.GroupPermissionArchiveTask,
 					},
+				},
+				{
+					ID:          "model3d",
+					Type:        types.ViewerTypeBuiltin,
+					DisplayName: "fileManager.model3dViewer",
+					Exts:        []string{"glb", "gltf", "fbx", "obj", "stl", "ply"},
+					MaxSize:     104857600,
 				},
 			},
 		},
@@ -505,6 +517,7 @@ var DefaultSettings = map[string]string{
 	"filter_email_provider":                      "0",
 	"filter_email_provider_rule":                 "",
 	"disable_sub_address_email":                  "0",
+	"shared_with_me_mode":                        "link",
 	"default_group":                              `2`,
 	"fromName":                                   `Cloudreve`,
 	"mail_keepalive":                             `30`,

@@ -4,6 +4,7 @@ import {
   Collapse,
   createFilterOptions,
   FormControl,
+  InputAdornment,
   List,
   ListItemButton,
   ListItemIcon,
@@ -29,6 +30,7 @@ import BookInformation from "../../../Icons/BookInformation.tsx";
 import ClockArrowDownload from "../../../Icons/ClockArrowDownload.tsx";
 import Eye from "../../../Icons/Eye.tsx";
 import TableSettingsOutlined from "../../../Icons/TableSettings.tsx";
+import Tag from "../../../Icons/Tag.tsx";
 import Timer from "../../../Icons/Timer.tsx";
 import WalletCreditCard from "../../../Icons/WalletCreditCard.tsx";
 
@@ -85,6 +87,8 @@ export interface ShareSetting {
   show_readme?: boolean;
   downloads?: boolean;
   expires?: boolean;
+  note_enabled?: boolean;
+  note?: string;
   price?: boolean;
 
   downloads_val: valueOption;
@@ -156,13 +160,14 @@ const ShareSettingContent = ({ setting, file, editing, onSettingChange }: ShareS
     });
   };
 
-  const handleCheck = (prop: "is_private" | "share_view" | "show_readme" | "expires" | "downloads" | "price") => () => {
-    if (!setting[prop]) {
-      handleExpand(prop)(null, true);
-    }
+  const handleCheck =
+    (prop: "is_private" | "share_view" | "show_readme" | "expires" | "downloads" | "note_enabled" | "price") => () => {
+      if (!setting[prop]) {
+        handleExpand(prop === "note_enabled" ? "note" : prop)(null, true);
+      }
 
-    onSettingChange({ ...setting, [prop]: !setting[prop] });
-  };
+      onSettingChange({ ...setting, [prop]: !setting[prop] });
+    };
 
   return (
     <List
@@ -399,6 +404,55 @@ const ShareSettingContent = ({ setting, file, editing, onSettingChange }: ShareS
           </AccordionDetails>
         </Accordion>
       )}
+      <Accordion expanded={expanded === "note"} onChange={handleExpand("note")}>
+        <AccordionSummary aria-controls="panel-note-content" id="panel-note-header">
+          <StyledListItemButton>
+            <ListItemIcon>
+              <Tag />
+            </ListItemIcon>
+            <ListItemText primary={t("application:modals.shareNote")} />
+            <ListItemSecondaryAction>
+              <Checkbox checked={!!setting.note_enabled} onChange={handleCheck("note_enabled")} />
+            </ListItemSecondaryAction>
+          </StyledListItemButton>
+        </AccordionSummary>
+        <AccordionDetails>
+          <FilledTextField
+            variant="filled"
+            fullWidth
+            label={t("application:modals.shareNote")}
+            placeholder={t("application:modals.shareNotePlaceholder")}
+            value={setting.note ?? ""}
+            onChange={(e) => {
+              const val = e.target.value.replace(/[\r\n]+/g, " ");
+              if (val.length <= 100) {
+                onSettingChange({
+                  ...setting,
+                  note_enabled: val.length > 0 ? true : setting.note_enabled,
+                  note: val,
+                });
+              }
+            }}
+            slotProps={{
+              htmlInput: { maxLength: 100 },
+              input: {
+                endAdornment:
+                  (setting.note?.length ?? 0) >= 80 ? (
+                    <InputAdornment position="end">
+                      <Typography
+                        variant="caption"
+                        color={(setting.note?.length ?? 0) >= 100 ? "warning.main" : "text.secondary"}
+                        sx={{ fontVariantNumeric: "tabular-nums" }}
+                      >
+                        {setting.note?.length}/100
+                      </Typography>
+                    </InputAdornment>
+                  ) : undefined,
+              },
+            }}
+          />
+        </AccordionDetails>
+      </Accordion>
       {pointEnabled && (
         <Accordion expanded={expanded === "price"} onChange={handleExpand("price")}>
           <AccordionSummary aria-controls="panel1a-content" id="panel1a-header">

@@ -1,8 +1,8 @@
-From c94ab7c6c75b7ed1043665a1140c321d6b214dd1 Mon Sep 17 00:00:00 2001
+From 1f9dc9348fbab914ac7291d9063648615dfdd848 Mon Sep 17 00:00:00 2001
 From: KumaKorin <me@korin.im>
 Date: Fri, 16 Oct 2026 14:56:08 +0800
-Subject: [PATCH] feat: support group storage policies, fix share settings, and
- restore move and copy capabilities
+Subject: [PATCH 3/7] feat: support group storage policies, fix share settings,
+ and restore move and copy capabilities
 
 ---
  package.json                                  |  2 +-
@@ -20,7 +20,7 @@ Subject: [PATCH] feat: support group storage policies, fix share settings, and
  12 files changed, 121 insertions(+), 43 deletions(-)
 
 diff --git a/package.json b/package.json
-index 3713dc5..d0214aa 100644
+index 86a710f..ba9769f 100644
 --- a/package.json
 +++ b/package.json
 @@ -1,5 +1,5 @@
@@ -28,10 +28,10 @@ index 3713dc5..d0214aa 100644
 -  "name": "cloudreve-frontend-pro",
 +  "name": "cloudreve-frontend",
    "private": true,
-   "version": "4.19.1",
+   "version": "4.20.0",
    "type": "module",
 diff --git a/src/api/dashboard.ts b/src/api/dashboard.ts
-index e90303e..35892bd 100644
+index 64ba13e..5e29c53 100644
 --- a/src/api/dashboard.ts
 +++ b/src/api/dashboard.ts
 @@ -46,13 +46,14 @@ export interface GroupEnt extends CommonMixin {
@@ -387,10 +387,10 @@ index 046e3f8..225f555 100644
      display.hasUpdatable && display.orCapability && display.orCapability.enabled(NavigatorCapability.update_metadata);
    display.showChangeFolderColor =
 diff --git a/src/component/FileManager/Dialogs/Share/ShareSetting.tsx b/src/component/FileManager/Dialogs/Share/ShareSetting.tsx
-index a3fb877..654c54a 100644
+index 0995018..eefb960 100644
 --- a/src/component/FileManager/Dialogs/Share/ShareSetting.tsx
 +++ b/src/component/FileManager/Dialogs/Share/ShareSetting.tsx
-@@ -135,9 +135,9 @@ const ShareSettingContent = ({ setting, file, editing, onSettingChange }: ShareS
+@@ -139,9 +139,9 @@ const ShareSettingContent = ({ setting, file, editing, onSettingChange }: ShareS
  
    const [expanded, setExpanded] = useState<string | undefined>(undefined);
  

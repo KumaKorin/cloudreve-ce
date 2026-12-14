@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/encrypt"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/eventhub"
@@ -126,6 +128,10 @@ func (f *DBFS) List(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fi
 	parent, err := f.getFileByPath(ctx, navigator, path)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parent not exist: %w", err)
+	}
+
+	if err := checkSharePermission(ctx, path, navigator, types.FilePermissionList); err != nil {
+		return nil, nil, err
 	}
 
 	pageSize := 0
@@ -350,6 +356,9 @@ func (f *DBFS) SharedAddressTranslation(ctx context.Context, path *fs.URI, opts 
 	target, err := f.getFileByPath(ctx, navigator, path)
 	if err != nil {
 		if errors.Is(err, ErrSymbolicFolderFound) && target.Type() == types.FileTypeFolder {
+			if err := checkSharePermission(ctx, path, navigator, types.FilePermissionRead, types.FilePermissionList); err != nil {
+				return nil, nil, err
+			}
 			return uriTranslation(target, true)
 		}
 
@@ -359,6 +368,10 @@ func (f *DBFS) SharedAddressTranslation(ctx context.Context, path *fs.URI, opts 
 
 		// Request URI does not exist, return most recent ancestor
 		return target, path, err
+	}
+
+	if err := checkSharePermission(ctx, path, navigator, types.FilePermissionRead, types.FilePermissionList); err != nil {
+		return nil, nil, err
 	}
 
 	if target.IsSymbolic() {
@@ -404,6 +417,17 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 	target, err := f.getFileByPath(ctx, navigator, path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get target file: %w", err)
+	}
+
+	if slices.Contains(o.requiredCapabilities, NavigatorCapabilityDownloadFile) ||
+		slices.Contains(o.requiredCapabilities, NavigatorCapabilityGenerateThumb) {
+		if err := checkSharePermission(ctx, path, navigator, types.FilePermissionRead); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := checkSharePermission(ctx, path, navigator, types.FilePermissionRead, types.FilePermissionList); err != nil {
+			return nil, err
+		}
 	}
 
 	if o.notRoot && (target == nil || target.IsRootFolder()) {
@@ -453,10 +477,12 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 
 	// Calculate folder summary if requested
 	if o.loadFolderSummary && target != nil && target.Type() == types.FileTypeFolder {
-		if path.FileSystem() == constants.FileSystemShare {
-			if sn, ok := navigator.(*shareNavigator); ok && sn.HasPermission(types.FilePermissionList) {
-				ctx = WithBypassOwnerCheck(ctx)
-			}
+		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() && an.HasPermission(types.FilePermissionList) {
+			ctx = WithBypassOwnerCheck(ctx)
+		}
+
+		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+			ctx = WithBypassOwnerCheck(ctx)
 		}
 
 		if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
@@ -554,13 +580,16 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
 		return err
 	}
 
-	if path.FileSystem() == constants.FileSystemShare {
-		if sn, ok := navigator.(*shareNavigator); ok && sn.HasPermission(types.FilePermissionRead) {
-			ctx = WithBypassOwnerCheck(ctx)
-		}
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() &&
+		(an.HasPermission(types.FilePermissionRead) || an.HasPermission(types.FilePermissionList)) {
+		ctx = WithBypassOwnerCheck(ctx)
 	}
 
-	// Require Read permission
+	// Require Read or List permission
+	if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+		// Administrator browsing another user's files (read-only).
+		ctx = WithBypassOwnerCheck(ctx)
+	}
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
 		return fs.ErrOwnerOnly
 	}
@@ -761,7 +790,7 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 		case constants.FileSystemTrash:
 			n = NewTrashNavigator(f.user, f.fileClient, f.l, config, f.hasher)
 		case constants.FileSystemSharedWithMe:
-			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.l, config, f.hasher)
+			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.shareClient, f.settingClient, f.l, config, f.hasher)
 		default:
 			return nil, fmt.Errorf("unknown file system %q", pathFs)
 		}
@@ -786,9 +815,21 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 	}
 
 	// Check fs capabilities
-	capabilities := res.Capabilities(false).Capability
+	// For the share navigator, capability filtering is dynamic (based on
+	// evaluated permissions) but the routing-level check here must pass for
+	// all capabilities that the share FS theoretically supports.  Use the
+	// static global set for this check; real per-user enforcement happens
+	// inside each operation via HasPermission.
+	var capSet *boolset.BooleanSet
+	if _, ok := res.(*shareNavigator); ok {
+		capSet = shareNavigatorCapability
+	} else if mn, ok := res.(*myNavigator); ok && mn.IsACLControlled() {
+		capSet = myNavigatorCapability
+	} else {
+		capSet = res.Capabilities(false).Capability
+	}
 	for _, capability := range requiredCapabilities {
-		if !capabilities.Enabled(int(capability)) {
+		if !capSet.Enabled(int(capability)) {
 			return nil, fs.ErrNotSupportedAction.WithError(fmt.Errorf("action %v is not supported under current fs", capability))
 		}
 	}
@@ -872,4 +913,19 @@ func allAncestors(targets []*File) []*ent.File {
 
 func WithBypassOwnerCheck(ctx context.Context) context.Context {
 	return context.WithValue(ctx, ByPassOwnerCheckCtxKey{}, true)
+}
+
+func checkSharePermission(ctx context.Context, path *fs.URI, navigator Navigator, anyOf ...types.FilePermission) error {
+	if bypass, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); ok && bypass {
+		return nil
+	}
+	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		for _, p := range anyOf {
+			if an.HasPermission(p) {
+				return nil
+			}
+		}
+		return fs.ErrOwnerOnly.WithError(fmt.Errorf("no permission"))
+	}
+	return nil
 }

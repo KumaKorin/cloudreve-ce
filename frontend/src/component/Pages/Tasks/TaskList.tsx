@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import PageHeader from "../PageHeader.tsx";
 import { getTasks } from "../../../api/api.ts";
 import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
+import { refreshPolicyOptions } from "../../../redux/thunks/settings.ts";
 import Nothing from "../../Common/Nothing.tsx";
 import TaskCard from "./TaskCard.tsx";
 import PageContainer from "../PageContainer.tsx";
@@ -22,6 +23,12 @@ const TaskList = () => {
   const [loading, setLoading] = useState(false);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const interval = React.useRef<NodeJS.Timeout>();
+
+  useEffect(() => {
+    if (!policyOption) {
+      dispatch(refreshPolicyOptions());
+    }
+  }, [policyOption, dispatch]);
 
   useEffect(() => {
     if (autoRefresh && !interval.current) {

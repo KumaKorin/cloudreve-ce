@@ -191,6 +191,13 @@ export const router = createBrowserRouter([
                 },
               },
               {
+                path: "duplicates",
+                async lazy() {
+                  let { DuplicateEntitySetting } = await import("../component/Admin/AdminBundle.tsx");
+                  return { Component: DuplicateEntitySetting };
+                },
+              },
+              {
                 path: "task",
                 async lazy() {
                   let { TaskList } = await import("../component/Admin/AdminBundle.tsx");

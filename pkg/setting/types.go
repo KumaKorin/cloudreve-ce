@@ -31,6 +31,13 @@ const (
 	CaptchaCap       = CaptchaType("cap")
 )
 
+type SharedWithMeMode string
+
+const (
+	SharedWithMeModeLink SharedWithMeMode = "link"
+	SharedWithMeModeACL  SharedWithMeMode = "acl"
+)
+
 type ReCaptcha struct {
 	Key    string
 	Secret string
@@ -103,6 +110,7 @@ var (
 	QueueTypeEntityRecycle  = QueueType("recycle")
 	QueueTypeSlave          = QueueType("slave")
 	QueueTypeRemoteDownload = QueueType("remote_download")
+	QueueTypeSHA256         = QueueType("sha256")
 )
 
 type CronType string
@@ -214,9 +222,10 @@ type AvatarProcess struct {
 }
 
 type CustomNavItem struct {
-	Icon string `json:"icon"`
-	Name string `json:"name"`
-	URL  string `json:"url"`
+	Icon     string `json:"icon"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	GroupIDs []int  `json:"group_ids,omitempty"`
 }
 
 type CustomHTML struct {
