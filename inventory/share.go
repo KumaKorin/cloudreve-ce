@@ -55,6 +55,9 @@ type (
 		DeleteBatchByUserID(ctx context.Context, uid int, shareIds []int) error
 		// List returns a list of shares with the given args.
 		List(ctx context.Context, args *ListShareArgs) (*ListShareResult, error)
+		// ListAccessibleCandidates returns active, passwordless, non-expired shares
+		// not owned by excludeUserID for ACL evaluation in "shared with me".
+		ListAccessibleCandidates(ctx context.Context, excludeUserID int) ([]*ent.Share, error)
 		// CountByTimeRange counts the number of shares created in the given time range.
 		CountByTimeRange(ctx context.Context, start, end *time.Time) (int, error)
 	}
@@ -255,6 +258,27 @@ func IsShareExpired(share *ent.Share) error {
 	}
 
 	return nil
+}
+
+func (c *shareClient) ListAccessibleCandidates(ctx context.Context, excludeUserID int) ([]*ent.Share, error) {
+	now := time.Now()
+	q := c.client.Share.Query().
+		Where(
+			share.HasUserWith(
+				user.IDNEQ(excludeUserID),
+				user.StatusEQ(user.StatusActive),
+			),
+			share.Or(share.PasswordIsNil(), share.PasswordEQ("")),
+			share.Or(share.ExpiresIsNil(), share.ExpiresGT(now)),
+			share.Or(share.RemainDownloadsIsNil(), share.RemainDownloadsGT(0)),
+			share.HasFileWith(file.FileChildrenNotNil()),
+		).
+		Order(share.ByID(sql.OrderDesc()))
+
+	ctx = context.WithValue(ctx, LoadShareFile{}, true)
+	ctx = context.WithValue(ctx, LoadShareUser{}, true)
+	ctx = context.WithValue(ctx, LoadUserGroup{}, true)
+	return withShareEagerLoading(ctx, q).All(ctx)
 }
 
 func (c *shareClient) List(ctx context.Context, args *ListShareArgs) (*ListShareResult, error) {

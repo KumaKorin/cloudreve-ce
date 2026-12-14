@@ -517,6 +517,7 @@ var DefaultSettings = map[string]string{
 	"filter_email_provider":                      "0",
 	"filter_email_provider_rule":                 "",
 	"disable_sub_address_email":                  "0",
+	"shared_with_me_mode":                        "link",
 	"default_group":                              `2`,
 	"fromName":                                   `Cloudreve`,
 	"mail_keepalive":                             `30`,

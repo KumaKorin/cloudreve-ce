@@ -793,7 +793,7 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 		case constants.FileSystemTrash:
 			n = NewTrashNavigator(f.user, f.fileClient, f.l, config, f.hasher)
 		case constants.FileSystemSharedWithMe:
-			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.l, config, f.hasher)
+			n = NewSharedWithMeNavigator(f.user, f.fileClient, f.shareClient, f.settingClient, f.l, config, f.hasher)
 		default:
 			return nil, fmt.Errorf("unknown file system %q", pathFs)
 		}

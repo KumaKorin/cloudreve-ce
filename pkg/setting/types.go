@@ -31,6 +31,13 @@ const (
 	CaptchaCap       = CaptchaType("cap")
 )
 
+type SharedWithMeMode string
+
+const (
+	SharedWithMeModeLink SharedWithMeMode = "link"
+	SharedWithMeModeACL  SharedWithMeMode = "acl"
+)
+
 type ReCaptcha struct {
 	Key    string
 	Secret string

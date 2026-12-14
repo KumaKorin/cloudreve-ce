@@ -58,6 +58,7 @@ type SiteConfig struct {
 	CustomProps          []types.CustomProps        `json:"custom_props,omitempty"`
 	ShowEncryptionStatus bool                       `json:"show_encryption_status,omitempty"`
 	FullTextSearch       bool                       `json:"full_text_search,omitempty"`
+	SharedWithMeMode     setting.SharedWithMeMode   `json:"shared_with_me_mode,omitempty"`
 
 	// Thumbnail section
 	ThumbExts []string `json:"thumb_exts,omitempty"`
@@ -126,6 +127,7 @@ func (s *GetSettingService) GetSiteConfig(c *gin.Context) (*SiteConfig, error) {
 			CustomProps:          customProps,
 			ShowEncryptionStatus: showEncryptionStatus,
 			FullTextSearch:       settings.FTSEnabled(c),
+			SharedWithMeMode:     settings.SharedWithMeMode(c),
 		}, nil
 	case "emojis":
 		emojis := settings.EmojiPresets(c)

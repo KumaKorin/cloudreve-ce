@@ -245,6 +245,8 @@ type (
 		FilterEmailProviderRule(ctx context.Context) []string
 		// DisableSubAddressEmail returns true if sub-address email (+ address) is disabled.
 		DisableSubAddressEmail(ctx context.Context) bool
+		// SharedWithMeMode returns the mode for "shared with me" ("link" or "acl").
+		SharedWithMeMode(ctx context.Context) SharedWithMeMode
 	}
 	UseFirstSiteUrlCtxKey = struct{}
 )
@@ -897,6 +899,13 @@ func (s *settingProvider) FilterEmailProviderRule(ctx context.Context) []string 
 
 func (s *settingProvider) DisableSubAddressEmail(ctx context.Context) bool {
 	return s.getBoolean(ctx, "disable_sub_address_email", false)
+}
+
+func (s *settingProvider) SharedWithMeMode(ctx context.Context) SharedWithMeMode {
+	if strings.EqualFold(strings.TrimSpace(s.getString(ctx, "shared_with_me_mode", string(SharedWithMeModeLink))), string(SharedWithMeModeACL)) {
+		return SharedWithMeModeACL
+	}
+	return SharedWithMeModeLink
 }
 
 func (s *settingProvider) ExposeUserEmail(ctx context.Context) bool {
