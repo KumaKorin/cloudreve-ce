@@ -178,7 +178,7 @@ func (f *DBFS) List(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fi
 	if o.loadFilePublicMetadata {
 		ctx = context.WithValue(ctx, inventory.LoadFilePublicMetadata{}, true)
 	}
-	if o.loadFileShareIfOwned && parent != nil && parent.OwnerID() == f.user.ID {
+	if o.loadFileShareIfOwned && parent != nil && (parent.OwnerID() == f.user.ID || isAdminNavigator(navigator)) {
 		ctx = context.WithValue(ctx, inventory.LoadFileShare{}, true)
 	}
 
@@ -242,7 +242,7 @@ func (f *DBFS) Capacity(ctx context.Context, u *ent.User) (*fs.Capacity, error) 
 		return nil, serializer.NewError(serializer.CodeDBError, "Failed to get user's group", err)
 	}
 
-	res.Used = f.user.Storage
+	res.Used = u.Storage
 	res.Total = requesterGroup.MaxStorage
 	return res, nil
 }
@@ -440,7 +440,8 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 			EntityStoragePolicies: make(map[int]*ent.StoragePolicy),
 		}
 
-		if f.user.ID == target.OwnerID() {
+		isAdminNav := isAdminNavigator(navigator)
+		if f.user.ID == target.OwnerID() || isAdminNav {
 			extendedInfo.DirectLinks = target.Model.Edges.DirectLinks
 		}
 
@@ -454,7 +455,7 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 		}
 
 		target.FileExtendedInfo = extendedInfo
-		if target.OwnerID() == f.user.ID || f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+		if target.OwnerID() == f.user.ID || isAdminNav {
 			target.FileExtendedInfo.Shares = target.Model.Edges.Shares
 			if target.Model.Props != nil {
 				target.FileExtendedInfo.View = target.Model.Props.View
@@ -481,7 +482,7 @@ func (f *DBFS) Get(ctx context.Context, path *fs.URI, opts ...fs.Option) (fs.Fil
 			ctx = WithBypassOwnerCheck(ctx)
 		}
 
-		if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
+		if isAdminNavigator(navigator) {
 			ctx = WithBypassOwnerCheck(ctx)
 		}
 
@@ -586,8 +587,7 @@ func (f *DBFS) Walk(ctx context.Context, path *fs.URI, depth int, walk fs.WalkFu
 	}
 
 	// Require Read or List permission
-	if mn, ok := navigator.(*myNavigator); ok && mn.readOnly {
-		// Administrator browsing another user's files (read-only).
+	if isAdminNavigator(navigator) {
 		ctx = WithBypassOwnerCheck(ctx)
 	}
 	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
@@ -785,6 +785,8 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 		switch pathFs {
 		case constants.FileSystemMy:
 			n = NewMyNavigator(f.user, f.fileClient, f.userClient, f.l, config, f.hasher)
+		case constants.FileSystemAdmin:
+			n = NewAdminMyNavigator(f.user, f.fileClient, f.userClient, f.l, config, f.hasher)
 		case constants.FileSystemShare:
 			n = NewShareNavigator(f.user, f.fileClient, f.shareClient, f.l, config, f.hasher)
 		case constants.FileSystemTrash:
@@ -840,8 +842,8 @@ func (f *DBFS) getNavigator(ctx context.Context, path *fs.URI, requiredCapabilit
 func (f *DBFS) navigatorId(path *fs.URI) string {
 	uidHashed := hashid.EncodeUserID(f.hasher, f.user.ID)
 	switch path.FileSystem() {
-	case constants.FileSystemMy:
-		return fmt.Sprintf("%s/%s/%d", constants.FileSystemMy, path.ID(uidHashed), f.user.ID)
+	case constants.FileSystemMy, constants.FileSystemAdmin:
+		return fmt.Sprintf("%s/%s/%d", path.FileSystem(), path.ID(uidHashed), f.user.ID)
 	case constants.FileSystemShare:
 		return fmt.Sprintf("%s/%s/%d", constants.FileSystemShare, path.ID(uidHashed), f.user.ID)
 	case constants.FileSystemTrash:
@@ -873,8 +875,11 @@ func generateSavePath(policy *ent.StoragePolicy, req *fs.UploadRequest, user *en
 }
 
 func canMoveOrCopyTo(src, dst *fs.URI, isCopy bool) bool {
+	isMyOrAdmin := func(t constants.FileSystemType) bool {
+		return t == constants.FileSystemMy || t == constants.FileSystemAdmin
+	}
 	if isCopy {
-		if src.FileSystem() == dst.FileSystem() && src.FileSystem() == constants.FileSystemMy {
+		if isMyOrAdmin(src.FileSystem()) && isMyOrAdmin(dst.FileSystem()) {
 			return true
 		}
 		if src.FileSystem() == constants.FileSystemShare && dst.FileSystem() == constants.FileSystemShare && src.ID("") == dst.ID("") {
@@ -885,6 +890,8 @@ func canMoveOrCopyTo(src, dst *fs.URI, isCopy bool) bool {
 		switch src.FileSystem() {
 		case constants.FileSystemMy:
 			return dst.FileSystem() == constants.FileSystemMy || dst.FileSystem() == constants.FileSystemTrash
+		case constants.FileSystemAdmin:
+			return dst.FileSystem() == constants.FileSystemAdmin && src.ID("") == dst.ID("")
 		case constants.FileSystemTrash:
 			return dst.FileSystem() == constants.FileSystemMy
 		case constants.FileSystemShare:

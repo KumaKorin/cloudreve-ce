@@ -749,6 +749,7 @@ export function syncViewSettings(
     const shouldUpdatedView =
       currentLogin &&
       !currentLogin.user.disable_view_sync &&
+      crUri.fs() != Filesystem.admin &&
       (parent?.owned || crUri.fs() == Filesystem.trash || crUri.fs() == Filesystem.shared_with_me);
 
     const currentView: ExplorerView = {

@@ -53,7 +53,8 @@ const TreeNavigation = React.memo(
 
     const pinned = usePinned();
     const alreadyPinned = base && pinned && pinned.find((p) => p.uri == base);
-    const showShareTree = base && currentFs && currentFs == Filesystem.share && !alreadyPinned;
+    const showShareTree =
+      base && currentFs && (currentFs == Filesystem.share || currentFs == Filesystem.admin) && !alreadyPinned;
 
     useEffect(() => {
       if (showShareTree && scrollRef && scrollRef.current) {
@@ -79,7 +80,7 @@ const TreeNavigation = React.memo(
               <TransitionGroup>
                 {showShareTree && (
                   <Collapse key={"share"}>
-                    <TreeFiles level={0} path={base} elements={elements} />
+                    <TreeFiles level={0} path={base} elements={elements} canDrop={currentFs == Filesystem.admin} />
                   </Collapse>
                 )}
                 {isLogin && (

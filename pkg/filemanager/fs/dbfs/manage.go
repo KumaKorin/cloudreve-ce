@@ -57,7 +57,9 @@ func (f *DBFS) Create(ctx context.Context, path *fs.URI, fileType types.FileType
 			WithError(fmt.Errorf("object with the same name but different type %v already exist", ancestor.Type()))
 	}
 
-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		if !an.HasPermission(types.FilePermissionCreate) {
 			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission"))
 		}
@@ -169,7 +171,9 @@ func (f *DBFS) Rename(ctx context.Context, path *fs.URI, newName string) (fs.Fil
 	}
 	oldName := target.Name()
 
-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		if !an.HasPermission(types.FilePermissionUpdate) {
 			return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no rename permission"))
 		}
@@ -280,7 +284,9 @@ func (f *DBFS) SoftDelete(ctx context.Context, path ...*fs.URI) error {
 		}
 
 		fileCtx := ctx
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			fileCtx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionDelete) {
 				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
 				continue
@@ -382,7 +388,9 @@ func (f *DBFS) Delete(ctx context.Context, path []*fs.URI, opts ...fs.Option) ([
 		}
 
 		fileCtx := ctx
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			fileCtx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionDelete) {
 				ae.Add(p.String(), fs.ErrOwnerOnly.WithError(fmt.Errorf("no delete permission")))
 				continue
@@ -453,7 +461,9 @@ func (f *DBFS) VersionControl(ctx context.Context, path *fs.URI, versionId int, 
 		return nil, fmt.Errorf("failed to get target file: %w", err)
 	}
 
-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		perm := types.FilePermissionUpdate
 		if delete {
 			perm = types.FilePermissionDelete
@@ -582,7 +592,9 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 	}
 
 	dstCtx := ctx
-	if an, ok := dstNavigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(dstNavigator) {
+		dstCtx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := dstNavigator.(aclNavigator); ok && an.IsACLControlled() {
 		if !an.HasPermission(types.FilePermissionCreate) {
 			return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no create permission in destination"))
 		}
@@ -626,7 +638,9 @@ func (f *DBFS) MoveOrCopy(ctx context.Context, path []*fs.URI, dst *fs.URI, isCo
 		}
 
 		fileCtx := ctx
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			fileCtx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			perm := types.FilePermissionDelete
 			if isCopy {
 				perm = types.FilePermissionRead
@@ -795,21 +809,25 @@ func (f *DBFS) TraverseFile(ctx context.Context, fileID int) (fs.File, error) {
 	}
 
 	rootUri := newMyUri()
+	userRootUri := rootUri
 	if fileModel.OwnerID != f.user.ID {
-		rootUri = newMyIDUri(hashid.EncodeUserID(f.hasher, fileModel.OwnerID))
+		uid := hashid.EncodeUserID(f.hasher, fileModel.OwnerID)
+		rootUri = newMyIDUri(uid)
+		userRootUri = newAdminIDUri(uid)
 	}
 
 	if root.Name() != inventory.RootFolderName {
 		rootUri = newTrashUri(root.Name())
+		userRootUri = rootUri
 	}
 
-	navigator, err := f.getNavigator(ctx, rootUri)
+	navigator, err := f.getNavigator(ctx, userRootUri)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get navigator for root file: %w", err)
 	}
 
 	root.Path[pathIndexRoot] = rootUri
-	root.Path[pathIndexUser] = rootUri
+	root.Path[pathIndexUser] = userRootUri
 	file.CapabilitiesBs = navigator.Capabilities(false).Capability
 
 	return file, nil

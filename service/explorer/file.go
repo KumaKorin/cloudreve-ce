@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
@@ -864,7 +865,7 @@ func (s *MountPolicyService) Mount(c *gin.Context) ([]*StoragePolicy, error) {
 	}
 
 	isAdmin := user != nil && user.Edges.Group != nil && user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
-	if user == nil || (f.OwnerID() != user.ID && !isAdmin) {
+	if user == nil || (f.OwnerID() != user.ID && !(uri.FileSystem() == constants.FileSystemAdmin && isAdmin)) {
 		return nil, fs.ErrOwnerOnly
 	}
 

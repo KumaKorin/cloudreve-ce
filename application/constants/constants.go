@@ -27,6 +27,7 @@ type (
 
 const (
 	FileSystemMy           = FileSystemType("my")
+	FileSystemAdmin        = FileSystemType("admin")
 	FileSystemShare        = FileSystemType("share")
 	FileSystemTrash        = FileSystemType("trash")
 	FileSystemSharedWithMe = FileSystemType("shared_with_me")

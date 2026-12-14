@@ -23,7 +23,9 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
 		return fmt.Errorf("failed to get target file: %w", err)
 	}
 
-	if props.Permissions == nil {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if props.Permissions == nil {
 		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionUpdate) {
 				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
@@ -32,8 +34,7 @@ func (f *DBFS) PatchProps(ctx context.Context, uri *fs.URI, props *types.FilePro
 		}
 	}
 
-	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok &&
-		target.OwnerID() != f.user.ID && !f.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin)) {
+	if _, ok := ctx.Value(ByPassOwnerCheckCtxKey{}).(bool); !ok && target.OwnerID() != f.user.ID {
 		return fs.ErrOwnerOnly.WithError(fmt.Errorf("only file owner can modify file props"))
 	}
 
@@ -90,7 +91,9 @@ func (f *DBFS) PatchMetadata(ctx context.Context, path []*fs.URI, metas ...fs.Me
 		}
 
 		fileCtx := ctx
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			fileCtx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionUpdate) {
 				return fs.ErrOwnerOnly.WithError(fmt.Errorf("no update permission"))
 			}

@@ -108,6 +108,7 @@ export const useBreadcrumbButtons = ({
     if (uri.is_root()) {
       switch (uri.fs()) {
         case Filesystem.my:
+        case Filesystem.admin:
           if (uri.is_search()) {
             const searchCategory = uri.query(UriQuery.category);
             if (searchCategory.length == 1) {
@@ -122,6 +123,9 @@ export const useBreadcrumbButtons = ({
                   return t("navbar.documents");
               }
             }
+          }
+          if (uri.fs() == Filesystem.admin) {
+            return t("navbar.hisFilesAdmin");
           }
           if (uri.id()) {
             const current = SessionManager.currentLoginOrNull();
@@ -160,6 +164,7 @@ export const useBreadcrumbButtons = ({
     if (uri.is_root()) {
       switch (uri.fs()) {
         case Filesystem.my:
+        case Filesystem.admin:
           if (uri.is_search()) {
             const searchCategory = uri.query(UriQuery.category);
             if (searchCategory.length == 1) {

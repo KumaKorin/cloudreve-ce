@@ -39,7 +39,7 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
   const { formRef, values, setUser } = useContext(UserDialogContext);
 
   const openUserFiles = useCallback(() => {
-    window.open(`/home?path=${encodeURIComponent(`cloudreve://${values.hash_id}@my`)}`, "_blank");
+    window.open(`/home?path=${encodeURIComponent(`cloudreve://${values.hash_id}@admin`)}`, "_blank");
   }, [values.hash_id]);
 
   const removeAvatar = useCallback(() => {
@@ -149,12 +149,7 @@ const UserForm = ({ reload, setLoading }: { reload: () => void; setLoading: (loa
             </Typography>
           </SettingForm>
           <Box>
-            <SecondaryButton
-              sx={{ mt: 1 }}
-              onClick={openUserFiles}
-              variant="contained"
-              startIcon={<OpenInNew />}
-            >
+            <SecondaryButton sx={{ mt: 1 }} onClick={openUserFiles} variant="contained" startIcon={<OpenInNew />}>
               {t("user.openUserFiles")}
             </SecondaryButton>
           </Box>

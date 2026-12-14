@@ -277,7 +277,7 @@ export const getActionOpt = (
     targets.length == 1 &&
     !!currentUser &&
     groupBs.enabled(GroupPermission.share) &&
-    (targets[0].owned || groupBs.enabled(GroupPermission.is_admin) || display.hasShareable) &&
+    (targets[0].owned || display.hasShareable) &&
     display.orCapability &&
     display.orCapability.enabled(NavigatorCapability.share) &&
     (!targets[0].metadata ||
@@ -302,7 +302,7 @@ export const getActionOpt = (
   display.showDownload =
     display.hasReadable && display.orCapability && display.orCapability.enabled(NavigatorCapability.download_file);
   display.showDirectLink =
-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
+    display.hasOwned &&
     display.orCapability &&
     (currentUserAnonymous?.group?.direct_link_batch_size ?? 0) >= targets.length &&
     display.orCapability.enabled(NavigatorCapability.download_file);
@@ -353,9 +353,7 @@ export const getActionOpt = (
     display.hasReadable &&
     canManageVersion(targets[0], display.orCapability);
   display.showPermissions =
-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
-    display.orCapability &&
-    display.orCapability.enabled(NavigatorCapability.set_permission);
+    display.hasOwned && display.orCapability && display.orCapability.enabled(NavigatorCapability.set_permission);
   display.showManageShares =
     targets.length == 1 &&
     targets[0].shared &&
@@ -371,7 +369,7 @@ export const getActionOpt = (
     display.orCapability &&
     display.orCapability.enabled(NavigatorCapability.download_file);
   display.showRelocate =
-    (display.hasOwned || groupBs.enabled(GroupPermission.is_admin)) &&
+    display.hasOwned &&
     !!currentUser &&
     groupBs.enabled(GroupPermission.relocate) &&
     display.orCapability &&

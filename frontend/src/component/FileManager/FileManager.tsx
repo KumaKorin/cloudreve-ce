@@ -1,11 +1,13 @@
-import { Box, Stack, useMediaQuery, useTheme } from "@mui/material";
+import { Alert, Box, Stack, useMediaQuery, useTheme } from "@mui/material";
 import { useEffect } from "react";
 import { useHotkeys } from "react-hotkeys-hook";
+import { useTranslation } from "react-i18next";
 import useNavigation from "../../hooks/useNavigation.tsx";
 import { clearSelected } from "../../redux/fileManagerSlice.ts";
 import { resetDialogs } from "../../redux/globalStateSlice.ts";
-import { useAppDispatch } from "../../redux/hooks.ts";
+import { useAppDispatch, useAppSelector } from "../../redux/hooks.ts";
 import { resetFm, selectAll, shortCutDelete } from "../../redux/thunks/filemanager.ts";
+import { Filesystem } from "../../util/uri.ts";
 import ImageViewer from "../Viewers/ImageViewer/ImageViewer.tsx";
 import Explorer from "./Explorer/Explorer.tsx";
 import { FmIndexContext } from "./FmIndexContext.tsx";
@@ -27,10 +29,12 @@ export interface FileManagerProps {
 }
 
 export const FileManager = ({ index = 0, initialPath, skipRender }: FileManagerProps) => {
+  const { t } = useTranslation();
   const dispatch = useAppDispatch();
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
   const isTablet = useMediaQuery(theme.breakpoints.down("md"));
+  const currentFs = useAppSelector((state) => state.fileManager[index].current_fs);
 
   useNavigation(index, initialPath);
 
@@ -95,6 +99,18 @@ export const FileManager = ({ index = 0, initialPath, skipRender }: FileManagerP
         spacing={1}
       >
         <NavHeader />
+        {index == FileManagerIndex.main && currentFs == Filesystem.admin && (
+          <Alert
+            severity="warning"
+            sx={{
+              mx: isMobile ? 2 : 0,
+              py: 0.25,
+              borderRadius: (theme) => `${theme.shape.borderRadius}px`,
+            }}
+          >
+            {t("navbar.adminModeTip")}
+          </Alert>
+        )}
         <Box sx={{ display: "flex", flexGrow: 1, overflowY: "auto" }}>
           <Explorer />
           {index == FileManagerIndex.main && (isTablet ? <SidebarDialog /> : <Sidebar />)}
