@@ -601,6 +601,11 @@ func newMyIDUri(uid string) *fs.URI {
 	return res
 }
 
+func newAdminIDUri(uid string) *fs.URI {
+	res, _ := fs.NewUriFromString(fmt.Sprintf("%s://%s@%s", constants.CloudreveScheme, uid, constants.FileSystemAdmin))
+	return res
+}
+
 func newTrashUri(name string) *fs.URI {
 	res, _ := fs.NewUriFromString(fmt.Sprintf("%s://%s", constants.CloudreveScheme, constants.FileSystemTrash))
 	return res.Join(name)

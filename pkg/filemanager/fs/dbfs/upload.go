@@ -33,7 +33,9 @@ func (f *DBFS) PreValidateUpload(ctx context.Context, dst *fs.URI, files ...fs.P
 		return fmt.Errorf("destination is not a folder")
 	}
 
-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
 			return fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
 		}
@@ -114,7 +116,9 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		return nil, fs.ErrPathNotExist
 	}
 
-	if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+	if isAdminNavigator(navigator) {
+		ctx = WithBypassOwnerCheck(ctx)
+	} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 		perm := types.FilePermissionCreate
 		if fileExisted {
 			perm = types.FilePermissionUpdate
@@ -185,9 +189,9 @@ func (f *DBFS) PrepareUpload(ctx context.Context, req *fs.UploadRequest, opts ..
 		(req.Props.EntityType != nil && *req.Props.EntityType == types.EntityTypeThumbnail) &&
 		req.ImportFrom == nil
 	if req.Props.SavePath == "" || isThumbnailAndPolicyNotAvailable {
-		req.Props.SavePath = generateSavePath(policy, req, f.user)
+		req.Props.SavePath = generateSavePath(policy, req, owner)
 		if isThumbnailAndPolicyNotAvailable {
-			req.Props.SavePath = path.Clean(util.ReplaceMagicVar(f.settingClient.ThumbEntitySuffix(ctx), fs.Separator, true, true, time.Now(), f.user.ID, req.Props.Uri.Name(), req.Props.Uri.Path(), req.Props.SavePath))
+			req.Props.SavePath = path.Clean(util.ReplaceMagicVar(f.settingClient.ThumbEntitySuffix(ctx), fs.Separator, true, true, time.Now(), owner.ID, req.Props.Uri.Name(), req.Props.Uri.Path(), req.Props.SavePath))
 		}
 	}
 
@@ -303,7 +307,9 @@ func (f *DBFS) CompleteUpload(ctx context.Context, session *fs.UploadSession) (f
 		if _, err := f.getFileByPath(ctx, navigator, session.Props.Uri); err != nil {
 			return nil, fmt.Errorf("failed to get placeholder file: %w", err)
 		}
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			getCtx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) {
 				return nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
 			}
@@ -425,7 +431,9 @@ func (f *DBFS) CancelUploadSession(ctx context.Context, path *fs.URI, sessionID 
 		if _, err := f.getFileByPath(ctx, navigator, path); err != nil && !ent.IsNotFound(err) {
 			return nil, nil, fmt.Errorf("failed to get placeholder file: %w", err)
 		}
-		if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
+		if isAdminNavigator(navigator) {
+			ctx = WithBypassOwnerCheck(ctx)
+		} else if an, ok := navigator.(aclNavigator); ok && an.IsACLControlled() {
 			if !an.HasPermission(types.FilePermissionCreate) && !an.HasPermission(types.FilePermissionUpdate) && !an.HasPermission(types.FilePermissionDelete) {
 				return nil, nil, fs.ErrOwnerOnly.WithError(fmt.Errorf("no upload permission"))
 			}

@@ -523,7 +523,7 @@ func TestMyNavigator_CrossUserFileACL(t *testing.T) {
 	err = aliceFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Collab/final.txt", bobHashID)))
 	require.NoError(t, err)
 
-	// 6. Admin browsing Bob's files stays read-only (does not pick up collaborator write capabilities).
+	// 6. Least privilege on "@my" vs explicit elevation on "@admin".
 	adminPerms := &boolset.BooleanSet{}
 	boolset.Set(types.GroupPermissionIsAdmin, true, adminPerms)
 	adminGroup, err := client.Group.Create().SetName("admins").SetPermissions(adminPerms).SetStoragePoliciesID(policy.ID).Save(ctx)
@@ -531,11 +531,93 @@ func TestMyNavigator_CrossUserFileACL(t *testing.T) {
 	adminUser, err := client.User.Create().SetEmail("admin@example.com").SetNick("admin").SetStatus(user.StatusActive).SetGroupID(adminGroup.ID).Save(ctx)
 	require.NoError(t, err)
 	adminUser.Edges.Group = adminGroup
+	adminHashID := hashid.EncodeUserID(encoder, adminUser.ID)
 
+	// 6a. Non-admin Alice is denied access to "@admin".
+	_, err = aliceFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+
+	// 6b. Admin accessing unshared "cloudreve://<bob>@my" is denied (least privilege on @my).
 	adminFS := newDBFS(adminUser)
 	defer adminFS.Recycle()
-	_, adminList, err := adminFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
+	_, err = adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+	_, err = adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/Secret/secret.txt", bobHashID)))
+	require.ErrorIs(t, err, ErrPermissionDenied)
+
+	// 6c. When Bob explicitly grants Admin collaborator ACL, Admin gets those ACL write permissions under "@my" (not stuck read-only).
+	_, err = client.File.Create().
+		SetName("AdminCollab").SetOwnerID(bob.ID).SetParent(bobRoot).SetType(int(types.FileTypeFolder)).
+		SetProps(&types.FileProps{Permissions: &types.PermissionSettingReq{
+			UserExplicit: map[string]string{adminHashID: fullCollabPerm},
+		}}).
+		Save(ctx)
 	require.NoError(t, err)
-	require.False(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityCreateFile)))
-	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityListChildren)))
+
+	adminCollabFile, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@my/AdminCollab/note.txt", bobHashID)), types.FileTypeFile)
+	require.NoError(t, err)
+	require.Equal(t, bob.ID, adminCollabFile.OwnerID())
+	require.Equal(t, fmt.Sprintf("cloudreve://%s@my/AdminCollab/note.txt", bobHashID), adminCollabFile.Uri(false).String())
+
+	// 6d. Admin accessing "cloudreve://<bob>@admin" has full capabilities and can create, rename, move, patch Permissions, and soft-delete.
+	_, adminList, err := adminFS.List(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin", bobHashID)))
+	require.NoError(t, err)
+	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityCreateFile)))
+	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityRenameFile)))
+	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityDeleteFile)))
+	require.True(t, adminList.Props.Capability.Enabled(int(NavigatorCapabilityModifyProps)))
+	require.Equal(t, fmt.Sprintf("cloudreve://%s@admin/", bobHashID), adminList.Parent.Uri(false).String())
+	require.Equal(t, fmt.Sprintf("cloudreve://%s@my", bobHashID), adminList.Parent.Uri(true).String())
+
+	adminManagedFolder, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged", bobHashID)), types.FileTypeFolder)
+	require.NoError(t, err)
+	require.Equal(t, bob.ID, adminManagedFolder.OwnerID())
+
+	adminManagedFile, err := adminFS.Create(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/raw.txt", bobHashID)), types.FileTypeFile)
+	require.NoError(t, err)
+	require.Equal(t, bob.ID, adminManagedFile.OwnerID())
+
+	_, _, err = adminFS.Rename(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/raw.txt", bobHashID)), "renamed.txt")
+	require.NoError(t, err)
+
+	_, err = adminFS.MoveOrCopy(
+		ctx,
+		[]*fs.URI{mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged/renamed.txt", bobHashID))},
+		mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret", bobHashID)),
+		false,
+	)
+	require.NoError(t, err)
+
+	err = adminFS.PatchProps(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/AdminManaged", bobHashID)), &types.FileProps{
+		Permissions: &types.PermissionSettingReq{Everyone: readListPerm},
+	}, false)
+	require.NoError(t, err)
+
+	// SoftDelete in @admin records canonical cloudreve://<bob>@my/... restore URI so Bob can restore normally.
+	err = adminFS.SoftDelete(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret/renamed.txt", bobHashID)))
+	require.NoError(t, err)
+	softDeletedFile, err := adminFS.Get(ctx, mustURI(fmt.Sprintf("cloudreve://%s@admin/Secret/renamed.txt", bobHashID)))
+	require.Error(t, err)
+	require.Nil(t, softDeletedFile)
+
+	bobFS := newDBFS(bob)
+	defer bobFS.Recycle()
+	_, trashList, err := bobFS.List(ctx, mustURI("cloudreve://trash"), WithFilePublicMetadata())
+	require.NoError(t, err)
+	var foundRestoreURI string
+	for _, tf := range trashList.Files {
+		if v, ok := tf.Metadata()[MetadataRestoreUri]; ok && v == fmt.Sprintf("cloudreve://%s@my/Secret/renamed.txt", bobHashID) {
+			foundRestoreURI = v
+		}
+	}
+	require.Equal(t, fmt.Sprintf("cloudreve://%s@my/Secret/renamed.txt", bobHashID), foundRestoreURI)
+
+	// Capacity checks target owner's used storage rather than requester's storage.
+	bobWithGroup, err := userClient.GetByID(context.WithValue(ctx, inventory.LoadUserGroup{}, true), bob.ID)
+	require.NoError(t, err)
+	bobWithGroup.Storage = 1234
+	adminUser.Storage = 9999
+	capInfo, err := adminFS.Capacity(ctx, bobWithGroup)
+	require.NoError(t, err)
+	require.EqualValues(t, 1234, capInfo.Used)
 }

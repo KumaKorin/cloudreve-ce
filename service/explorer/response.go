@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
@@ -423,6 +424,11 @@ func BuildListResponse(ctx context.Context, u *ent.User, parent fs.File, res *fs
 	return r
 }
 
+func isAdminFileContext(u *ent.User, f fs.File) bool {
+	return f != nil && f.Uri(false) != nil && f.Uri(false).FileSystem() == constants.FileSystemAdmin &&
+		u != nil && u.Edges.Group != nil && u.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+}
+
 func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashid.Encoder, cap *boolset.BooleanSet) *FileResponse {
 	var owner *ent.User
 	if f != nil {
@@ -445,7 +451,7 @@ func BuildFileResponse(ctx context.Context, u *ent.User, f fs.File, hasher hashi
 		Path:          f.Uri(false).String(),
 		Shared:        f.Shared(),
 		Capability:    cap,
-		Owned:         owner == nil || owner.ID == u.ID,
+		Owned:         owner == nil || owner.ID == u.ID || isAdminFileContext(u, f),
 		FolderSummary: f.FolderSummary(),
 		ExtendedInfo:  BuildExtendedInfo(ctx, u, f, hasher),
 		PrimaryEntity: hashid.EncodeEntityID(hasher, f.PrimaryEntityID()),
@@ -474,7 +480,7 @@ func BuildExtendedInfo(ctx context.Context, u *ent.User, f fs.File, hasher hashi
 		}),
 	}
 
-	if u.ID == f.OwnerID() || (u.Edges.Group != nil && u.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))) {
+	if u.ID == f.OwnerID() || isAdminFileContext(u, f) {
 		// Only owner/admin can see the shares settings.
 		ext.Shares = lo.Map(extendedInfo.Shares, func(s *ent.Share, index int) Share {
 			return *BuildShare(ctx, s, base, hasher, u, u, f.DisplayName(), f.Type(), true, false)

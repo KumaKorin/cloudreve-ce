@@ -18,6 +18,20 @@ import (
 
 var myNavigatorCapability = &boolset.BooleanSet{}
 
+// NewAdminMyNavigator creates an administrator navigator for accessing any user's
+// "my" file system with full privileges via the "@admin" file system scheme.
+func NewAdminMyNavigator(u *ent.User, fileClient inventory.FileClient, userClient inventory.UserClient, l logging.Logger,
+	config *setting.DBFS, hasher hashid.Encoder) Navigator {
+	n := NewMyNavigator(u, fileClient, userClient, l, config, hasher).(*myNavigator)
+	n.adminMode = true
+	return n
+}
+
+func isAdminNavigator(n Navigator) bool {
+	mn, ok := n.(*myNavigator)
+	return ok && mn.adminMode
+}
+
 // NewMyNavigator creates a navigator for user's "my" file system.
 func NewMyNavigator(u *ent.User, fileClient inventory.FileClient, userClient inventory.UserClient, l logging.Logger,
 	config *setting.DBFS, hasher hashid.Encoder) Navigator {
@@ -43,32 +57,17 @@ type myNavigator struct {
 	root           *File
 	disableRecycle bool
 	persist        func()
-	// readOnly is true when an administrator is browsing another user's files.
-	readOnly bool
-	// crossUserACL is true when a non-admin user accesses another user's files via File.Props.Permissions.
+	// adminMode is true when an administrator accesses a user's files via "@admin".
+	adminMode bool
+	// crossUserACL is true when accessing another user's files via "@my" with File.Props.Permissions.
 	crossUserACL    bool
 	evaluatedPerm   string
 	evaluatedPermBs *boolset.BooleanSet
 }
 
-// myNavigatorReadOnlyCapability is the capability set exposed to administrators
-// browsing other users' files: browsing, previewing and downloading only.
-var myNavigatorReadOnlyCapability = func() *boolset.BooleanSet {
-	bs := &boolset.BooleanSet{}
-	boolset.Sets(map[NavigatorCapability]bool{
-		NavigatorCapabilityDownloadFile:  true,
-		NavigatorCapabilityListChildren:  true,
-		NavigatorCapabilityGenerateThumb: true,
-		NavigatorCapabilityLockFile:      true,
-		NavigatorCapabilityInfo:          true,
-		NavigatorCapabilityEnterFolder:   true,
-	}, bs)
-	return bs
-}()
-
 func (n *myNavigator) capability() *boolset.BooleanSet {
-	if n.readOnly {
-		return myNavigatorReadOnlyCapability
+	if n.adminMode {
+		return myNavigatorCapability
 	}
 	if n.crossUserACL {
 		if n.evaluatedPerm == "" {
@@ -141,19 +140,18 @@ func (n *myNavigator) PersistState(kv cache.Driver, key string) {
 func (n *myNavigator) RestoreState(s State) error {
 	n.disableRecycle = true
 	if state, ok := s.(*File); ok {
+		isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+		if n.adminMode {
+			if !isAdmin {
+				return ErrPermissionDenied
+			}
+			n.crossUserACL = false
+		} else if state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID {
+			n.crossUserACL = true
+		}
 		n.root = state
 		n.evaluatedPerm = ""
 		n.evaluatedPermBs = nil
-		if state.OwnerModel != nil && state.OwnerModel.ID != n.user.ID {
-			isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
-			if isAdmin {
-				n.readOnly = true
-				n.crossUserACL = false
-			} else {
-				n.readOnly = false
-				n.crossUserACL = true
-			}
-		}
 		return nil
 	}
 
@@ -161,6 +159,11 @@ func (n *myNavigator) RestoreState(s State) error {
 }
 
 func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
+	isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+	if n.adminMode && !isAdmin {
+		return nil, ErrPermissionDenied
+	}
+
 	if n.root == nil {
 		// Anonymous user does not have a root folder.
 		if inventory.IsAnonymousUser(n.user) {
@@ -171,17 +174,11 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 		if err != nil {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("invalid user id"))
 		}
-		isAdmin := n.user.Edges.Group != nil && n.user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
-		if fsUid != n.user.ID {
-			if isAdmin {
-				// Administrators browse other users' files read-only.
-				n.readOnly = true
-				n.crossUserACL = false
-			} else {
-				// Non-admin users may access another user's files only via explicit File.Props.Permissions.
-				n.readOnly = false
-				n.crossUserACL = true
-			}
+		if n.adminMode {
+			n.crossUserACL = false
+		} else if fsUid != n.user.ID {
+			// Access to another user's files via "@my" strictly follows explicit File.Props.Permissions.
+			n.crossUserACL = true
 		}
 
 		ctx = context.WithValue(ctx, inventory.LoadUserGroup{}, true)
@@ -190,7 +187,7 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("user not found: %w", err))
 		}
 
-		if targetUser.Status != user.StatusActive && !isAdmin {
+		if targetUser.Status != user.StatusActive && !n.adminMode {
 			return nil, fs.ErrPathNotExist.WithError(fmt.Errorf("inactive user"))
 		}
 
@@ -202,7 +199,12 @@ func (n *myNavigator) To(ctx context.Context, path *fs.URI) (*File, error) {
 
 		n.root = newFile(nil, rootFile)
 		rootPath := path.Root()
-		n.root.Path[pathIndexRoot], n.root.Path[pathIndexUser] = rootPath, rootPath
+		if n.adminMode {
+			n.root.Path[pathIndexRoot] = newMyIDUri(hashid.EncodeUserID(n.hasher, targetUser.ID))
+			n.root.Path[pathIndexUser] = rootPath
+		} else {
+			n.root.Path[pathIndexRoot], n.root.Path[pathIndexUser] = rootPath, rootPath
+		}
 		n.root.OwnerModel = targetUser
 		n.root.disableView = fsUid != n.user.ID
 		n.root.IsUserRoot = true

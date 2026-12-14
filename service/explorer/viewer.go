@@ -352,7 +352,10 @@ func (service *WopiService) FileInfo(c *gin.Context) (*WopiFileInfo, error) {
 		return nil, serializer.NewError(serializer.CodeNotFound, "version not found", nil)
 	}
 
-	canEdit := file.PrimaryEntityID() == targetEntity.ID() && file.OwnerID() == user.ID && uri.FileSystem() == constants.FileSystemMy
+	isAdmin := user.Edges.Group != nil && user.Edges.Group.Permissions.Enabled(int(types.GroupPermissionIsAdmin))
+	canEdit := file.PrimaryEntityID() == targetEntity.ID() &&
+		((file.OwnerID() == user.ID && uri.FileSystem() == constants.FileSystemMy) ||
+			(uri.FileSystem() == constants.FileSystemAdmin && isAdmin))
 	cantPutRelative := !canEdit
 	siteUrl := settings.SiteURL(c)
 	info := &WopiFileInfo{
