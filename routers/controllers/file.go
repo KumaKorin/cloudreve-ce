@@ -230,9 +230,6 @@ func Thumb(c *gin.Context) {
 		return
 	}
 
-	if res != nil {
-		recordFileEvent(c, types.AuditLogThumbGenerated, service.Uri, &types.AuditLogContent{From: service.Uri})
-	}
 	c.JSON(200, serializer.Response{Data: res})
 }
 

@@ -12,6 +12,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/driver/local"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
@@ -211,6 +212,18 @@ func (m *manager) generateThumb(ctx context.Context, uri *fs.URI, ext string, es
 			return nil, fmt.Errorf("failed to find thumb entity")
 		}
 
+		opts := []audit.Option{
+			audit.WithFileID(file.ID()),
+			audit.WithEntityID(thumbEntity.ID()),
+			audit.WithContent(&types.AuditLogContent{
+				Category: int(types.AuditLogThumbGenerated),
+				From:     uri.String(),
+			}),
+		}
+		if m.user != nil {
+			opts = append(opts, audit.WithUserID(m.user.ID))
+		}
+		m.dep.AuditRecorder().RecordEvent(ctx, types.AuditLogThumbGenerated, opts...)
 	}
 
 	if m.settings.ThumbGCAfterGen(ctx) {
