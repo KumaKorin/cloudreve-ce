@@ -9,6 +9,7 @@ import (
 
 	"entgo.io/ent/dialect/sql"
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/setting"
 	_ "github.com/cloudreve/Cloudreve/v4/ent/runtime"
 	"github.com/cloudreve/Cloudreve/v4/inventory/debug"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
@@ -24,6 +25,9 @@ const (
 	DBVersionPrefix           = "db_version_"
 	EnvDefaultOverwritePrefix = "CR_SETTING_DEFAULT_"
 	EnvEnableAria2            = "CR_ENABLE_ARIA2"
+
+	ceSchemaVersionKey = "ce_schema_version"
+	ceSchemaVersion    = "1"
 )
 
 // InitializeDBClient runs migration and returns a new ent.Client with additional configurations
@@ -36,13 +40,46 @@ func InitializeDBClient(l logging.Logger,
 		if err := migrate(l, client, ctx, kv, requiredDbVersion); err != nil {
 			return nil, fmt.Errorf("failed to migrate database: %w", err)
 		}
+		ensureCESchemaVersion(l, client, ctx)
 	} else {
 		l.Info("Database schema is up to date.")
 		migrateDefaultSettings(l, client, ctx, kv)
+		if err := ensureCESchema(l, client, ctx); err != nil {
+			return nil, fmt.Errorf("failed to migrate CE database schema: %w", err)
+		}
 	}
 
 	//createMockData(client, ctx)
 	return client, nil
+}
+
+// ensureCESchema creates standalone CE tables (audit_logs, abuse_reports) when
+// upgrading an existing database whose upstream db_version marker already matches.
+// Uses a non-"db_version_" setting key so upstream applyPatches semver parsing is unaffected.
+func ensureCESchema(l logging.Logger, client *ent.Client, ctx context.Context) error {
+	s, err := client.Setting.Query().Where(setting.NameEQ(ceSchemaVersionKey)).First(ctx)
+	if err == nil && s.Value == ceSchemaVersion {
+		return nil
+	}
+	l.Info("Updating CE database schema to version %s...", ceSchemaVersion)
+	if err := client.Schema.Create(ctx); err != nil {
+		return err
+	}
+	ensureCESchemaVersion(l, client, ctx)
+	return nil
+}
+
+func ensureCESchemaVersion(l logging.Logger, client *ent.Client, ctx context.Context) {
+	count, err := client.Setting.Update().Where(setting.NameEQ(ceSchemaVersionKey)).SetValue(ceSchemaVersion).Save(ctx)
+	if err != nil {
+		l.Warning("Failed to update %s setting: %s", ceSchemaVersionKey, err)
+		return
+	}
+	if count == 0 {
+		if err := client.Setting.Create().SetName(ceSchemaVersionKey).SetValue(ceSchemaVersion).Exec(ctx); err != nil {
+			l.Warning("Failed to create %s setting: %s", ceSchemaVersionKey, err)
+		}
+	}
 }
 
 // NewRawEntClient returns a new ent.Client without additional configurations.

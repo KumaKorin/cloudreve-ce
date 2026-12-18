@@ -11,6 +11,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/statics"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/auth"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cluster"
@@ -148,6 +149,14 @@ type Dep interface {
 	SearchIndexer(ctx context.Context) searcher.SearchIndexer
 	// TextExtractor Get a singleton searcher.TextExtractor instance for text extraction.
 	TextExtractor(ctx context.Context) searcher.TextExtractor
+	// AuditLogClient returns an inventory.AuditLogClient instance.
+	AuditLogClient() inventory.AuditLogClient
+	// AbuseReportClient returns an inventory.AbuseReportClient instance.
+	AbuseReportClient() inventory.AbuseReportClient
+	// AuditRecorder returns the singleton async audit log recorder.
+	AuditRecorder() *audit.Recorder
+	// AuditArchiveManager returns the singleton audit log archive manager.
+	AuditArchiveManager() *audit.ArchiveManager
 }
 
 type dependency struct {
@@ -200,6 +209,10 @@ type dependency struct {
 	eventHub              eventhub.EventHub
 	searchIndexer         searcher.SearchIndexer
 	textExtractor         searcher.TextExtractor
+	auditLogClient        inventory.AuditLogClient
+	abuseReportClient     inventory.AbuseReportClient
+	auditRecorder         *audit.Recorder
+	auditArchiveManager   *audit.ArchiveManager
 
 	configPath        string
 	isPro             bool
@@ -391,6 +404,40 @@ func (d *dependency) EventHub() eventhub.EventHub {
 	}
 	d.eventHub = eventhub.NewEventHub(d.UserClient(), d.FsEventClient(), d.SettingProvider())
 	return d.eventHub
+}
+
+func (d *dependency) AuditLogClient() inventory.AuditLogClient {
+	if d.auditLogClient != nil {
+		return d.auditLogClient
+	}
+	return inventory.NewAuditLogClient(d.DBClient(), d.ConfigProvider().Database().Type)
+}
+
+func (d *dependency) AbuseReportClient() inventory.AbuseReportClient {
+	if d.abuseReportClient != nil {
+		return d.abuseReportClient
+	}
+	return inventory.NewAbuseReportClient(d.DBClient(), d.ConfigProvider().Database().Type)
+}
+
+func (d *dependency) AuditRecorder() *audit.Recorder {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.auditRecorder != nil {
+		return d.auditRecorder
+	}
+	d.auditRecorder = audit.NewRecorder(d.AuditLogClient(), d.SettingProvider(), d.Logger())
+	return d.auditRecorder
+}
+
+func (d *dependency) AuditArchiveManager() *audit.ArchiveManager {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.auditArchiveManager != nil {
+		return d.auditArchiveManager
+	}
+	d.auditArchiveManager = audit.NewArchiveManager()
+	return d.auditArchiveManager
 }
 
 func (d *dependency) SearchIndexer(ctx context.Context) searcher.SearchIndexer {
@@ -967,6 +1014,15 @@ func (d *dependency) Shutdown(ctx context.Context) error {
 		go func() {
 			d.eventHub.Close()
 			defer wg.Done()
+		}()
+	}
+
+	if d.auditRecorder != nil {
+		recorder := d.auditRecorder
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			recorder.Close()
 		}()
 	}
 

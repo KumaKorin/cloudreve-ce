@@ -1,11 +1,16 @@
 package controllers
 
 import (
+	"net/http"
+	"strconv"
+
+	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/service/share"
 	"github.com/gin-gonic/gin"
-	"net/http"
 )
 
 // CreateShare 创建分享
@@ -17,6 +22,9 @@ func CreateShare(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogShare, audit.WithContent(&types.AuditLogContent{
+		From: service.Uri,
+	}))
 	c.JSON(200, serializer.Response{Data: uri})
 }
 
@@ -29,6 +37,9 @@ func EditShare(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogEditShare, audit.WithShareID(hashid.FromContext(c)), audit.WithContent(&types.AuditLogContent{
+		From: service.Uri,
+	}))
 	c.JSON(200, serializer.Response{Data: uri})
 }
 
@@ -41,6 +52,7 @@ func GetShare(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogShareLinkViewed, audit.WithShareID(hashid.FromContext(c)))
 	c.JSON(200, serializer.Response{Data: info})
 }
 
@@ -69,6 +81,7 @@ func DeleteShare(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteShare, audit.WithShareID(hashid.FromContext(c)))
 	c.JSON(200, serializer.Response{})
 }
 
@@ -77,8 +90,12 @@ func BatchDeleteShare(c *gin.Context) {
 	err := service.Delete(c)
 	if err != nil {
 		c.JSON(200, serializer.Err(c, err))
+		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteShare, audit.WithContent(&types.AuditLogContent{
+		Exts: map[string]string{"count": strconv.Itoa(len(service.ShareIDs))},
+	}))
 	c.JSON(200, serializer.Response{})
 }
 

@@ -695,3 +695,103 @@ func AdminListDuplicateEntities(c *gin.Context) {
 	}
 	c.JSON(200, serializer.Response{Data: res})
 }
+
+// AdminListEvents lists audit log events with filtering and pagination.
+func AdminListEvents(c *gin.Context) {
+	service := ParametersFromContext[*admin.AdminListService](c, admin.AdminListServiceParamsCtx{})
+	res, err := service.Events(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+// AdminGetEvent gets a single audit log entry by ID.
+func AdminGetEvent(c *gin.Context) {
+	service := ParametersFromContext[*admin.SingleEventService](c, admin.SingleEventParamCtx{})
+	res, err := service.Get(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+// AdminBatchDeleteEvents deletes audit log entries by IDs.
+func AdminBatchDeleteEvents(c *gin.Context) {
+	service := ParametersFromContext[*admin.BatchDeleteEventService](c, admin.BatchDeleteEventParamCtx{})
+	if err := service.DeleteEvents(c); err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{})
+}
+
+// AdminCleanupEvents deletes audit log entries before a given timestamp.
+func AdminCleanupEvents(c *gin.Context) {
+	service := ParametersFromContext[*admin.CleanupAuditLogService](c, admin.CleanupAuditLogParamCtx{})
+	if err := service.Cleanup(c); err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{})
+}
+
+// AdminCreateEventArchive creates an archive download job for audit log events.
+func AdminCreateEventArchive(c *gin.Context) {
+	service := ParametersFromContext[*admin.ArchiveAuditLogService](c, admin.ArchiveAuditLogParamCtx{})
+	res, err := service.CreateArchive(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+// AdminDownloadEventArchive streams a ZIP archive for an active archive token.
+func AdminDownloadEventArchive(c *gin.Context) {
+	admin.DownloadEventArchive(c)
+}
+
+// AdminGetEventArchiveStatus returns the status of an archive job.
+func AdminGetEventArchiveStatus(c *gin.Context) {
+	service := ParametersFromContext[*admin.ArchiveIDParam](c, admin.ArchiveIDParamCtx{})
+	res, err := service.Status(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+// AdminDeleteArchivedEvents deletes audit log entries covered by a completed archive job.
+func AdminDeleteArchivedEvents(c *gin.Context) {
+	service := ParametersFromContext[*admin.ArchiveIDParam](c, admin.ArchiveIDParamCtx{})
+	if err := service.DeleteArchived(c); err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{})
+}
+
+// AdminListAbuseReports lists abuse reports with filtering and pagination.
+func AdminListAbuseReports(c *gin.Context) {
+	service := ParametersFromContext[*admin.AdminListService](c, admin.AdminListServiceParamsCtx{})
+	res, err := service.AbuseReports(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
+}
+
+// AdminBatchDeleteAbuseReports deletes abuse reports by IDs.
+func AdminBatchDeleteAbuseReports(c *gin.Context) {
+	service := ParametersFromContext[*admin.BatchDeleteAbuseReportService](c, admin.BatchDeleteAbuseReportParamCtx{})
+	if err := service.DeleteAbuseReports(c); err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{})
+}

@@ -446,3 +446,106 @@ const (
 	ScopeDavAccountRead        = "DavAccount.Read"
 	ScopeDavAccountWrite       = "DavAccount.Write"
 )
+
+// AuditLogType identifies the type of an audit event log entry.
+type AuditLogType int
+
+const (
+	AuditLogServerStart AuditLogType = iota
+	AuditLogUserSignup
+	AuditLogEmailSent
+	AuditLogUserActivated
+	AuditLogUserLoginFailed
+	AuditLogUserLogin
+	AuditLogUserTokenRefresh
+	AuditLogFileCreate
+	AuditLogFileRename
+	AuditLogSetFilePermission
+	AuditLogEntityUploaded
+	AuditLogEntityDownloaded
+	AuditLogCopyFrom
+	AuditLogCopyTo
+	AuditLogMoveTo
+	AuditLogDeleteFile
+	AuditLogMoveToTrash
+	AuditLogShare
+	AuditLogShareLinkViewed
+	AuditLogSetCurrentVersion
+	AuditLogDeleteVersion
+	AuditLogThumbGenerated
+	AuditLogLivePhotoUploaded
+	AuditLogUpdateMetadata
+	AuditLogEditShare
+	AuditLogDeleteShare
+	AuditLogMount
+	AuditLogRelocate
+	AuditLogCreateArchive
+	AuditLogExtractArchive
+	AuditLogWebDAVLoginFailed
+	AuditLogWebDAVAccountCreate
+	AuditLogWebDAVAccountUpdate
+	AuditLogWebDAVAccountDelete
+	AuditLogPaymentCreated
+	AuditLogPointsChange
+	AuditLogPaymentPaid
+	AuditLogPaymentFulfilled
+	AuditLogPaymentFulfillFailed
+	AuditLogStorageAdded
+	AuditLogGroupChanged
+	AuditLogUserExceedQuotaNotified
+	AuditLogUserChanged
+	AuditLogGetDirectLink
+	AuditLogLinkAccount
+	AuditLogUnlinkAccount
+	AuditLogChangeNick
+	AuditLogChangeAvatar
+	AuditLogMembershipUnsubscribe
+	AuditLogChangePassword
+	AuditLogEnable2FA
+	AuditLogDisable2FA
+	AuditLogAddPasskey
+	AuditLogRemovePasskey
+	AuditLogRedeemGiftCode
+	AuditLogFileImported
+	AuditLogUpdateView
+	AuditLogDeleteDirectLink
+	AuditLogReportAbuse
+	AuditLogOAuthGrantCreate
+	AuditLogOAuthTokenExchange
+	AuditLogOAuthGrantRevoke
+)
+
+// AuditLogContent holds structured metadata for an audit log entry.
+type AuditLogContent struct {
+	Category          int               `json:"category,omitempty"`
+	Failed            bool              `json:"failed,omitempty"`
+	Error             string            `json:"error,omitempty"`
+	UserAgent         string            `json:"user_agent,omitempty"`
+	IsSystem          bool              `json:"is_system,omitempty"`
+	Reason            string            `json:"reason,omitempty"`
+	EmailTo           string            `json:"email_to,omitempty"`
+	EmailTitle        string            `json:"email_title,omitempty"`
+	OriginalName      string            `json:"original_name,omitempty"`
+	NewName           string            `json:"new_name,omitempty"`
+	From              string            `json:"from,omitempty"`
+	To                string            `json:"to,omitempty"`
+	EntityCreateTime  string            `json:"entity_create_time,omitempty"`
+	StoragePolicy     string            `json:"storage_policy,omitempty"`
+	StoragePolicyID   string            `json:"storage_policy_id,omitempty"`
+	StoragePolicyName string            `json:"storage_policy_name,omitempty"`
+	AccountID         int               `json:"account_id,omitempty"`
+	Account           string            `json:"account,omitempty"`
+	AccountURI        string            `json:"account_uri,omitempty"`
+	DirectLinkID      string            `json:"direct_link_id,omitempty"`
+	PasskeyID         int               `json:"passkey_id,omitempty"`
+	Name              string            `json:"name,omitempty"`
+	Exts              map[string]string `json:"exts,omitempty"`
+}
+
+// AbuseReportCategory represents the reason category of an abuse report.
+const (
+	AbuseReportCategoryCopyright = 0
+	AbuseReportCategoryHarmful   = 1
+	AbuseReportCategorySpam      = 2
+	AbuseReportCategoryOther     = 3
+)

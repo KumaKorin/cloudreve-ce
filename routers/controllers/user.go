@@ -4,6 +4,8 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
@@ -30,12 +32,17 @@ func FinishLoginAuthn(c *gin.Context) {
 	service := ParametersFromContext[*user.FinishPasskeyLoginService](c, user.FinishPasskeyLoginParameterCtx{})
 	u, err := service.FinishPasskeyLogin(c)
 	if err != nil {
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLoginFailed, audit.WithContent(&types.AuditLogContent{
+			Failed: true,
+			Error:  err.Error(),
+		}))
 		c.JSON(200, serializer.Err(c, err))
 		c.Abort()
 		return
 	}
 
 	util.WithValue(c, inventory.UserCtx{}, u)
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLogin, audit.WithUserID(u.ID))
 }
 
 // StartRegAuthn 开始注册WebAuthn信息
@@ -58,6 +65,7 @@ func FinishRegAuthn(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogAddPasskey)
 	c.JSON(200, serializer.Response{Data: res})
 }
 
@@ -70,6 +78,7 @@ func UserDeletePasskey(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogRemovePasskey)
 	c.JSON(200, serializer.Response{})
 }
 
@@ -78,6 +87,11 @@ func UserLoginValidation(c *gin.Context) {
 	service := ParametersFromContext[*user.UserLoginService](c, user.LoginParameterCtx{})
 	expectedUser, twoFaSession, err := service.Login(c)
 	if err != nil {
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLoginFailed, audit.WithContent(&types.AuditLogContent{
+			Failed:  true,
+			Error:   err.Error(),
+			EmailTo: service.UserName,
+		}))
 		c.JSON(200, serializer.Err(c, err))
 		c.Abort()
 		return
@@ -86,6 +100,7 @@ func UserLoginValidation(c *gin.Context) {
 	if twoFaSession == "" {
 		// No 2FA required, proceed
 		util.WithValue(c, inventory.UserCtx{}, expectedUser)
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLogin, audit.WithUserID(expectedUser.ID))
 		c.Next()
 		return
 	}
@@ -99,12 +114,17 @@ func UserLogin2FAValidation(c *gin.Context) {
 	service := ParametersFromContext[*user.OtpValidationService](c, user.OtpValidationParameterCtx{})
 	expectedUser, err := service.Verify2FA(c)
 	if err != nil {
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLoginFailed, audit.WithContent(&types.AuditLogContent{
+			Failed: true,
+			Error:  err.Error(),
+		}))
 		c.JSON(200, serializer.Err(c, err))
 		c.Abort()
 		return
 	}
 
 	util.WithValue(c, inventory.UserCtx{}, expectedUser)
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserLogin, audit.WithUserID(expectedUser.ID))
 	c.Next()
 }
 
@@ -132,6 +152,7 @@ func UserRefreshToken(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserTokenRefresh)
 	c.JSON(200, serializer.Response{
 		Data: resp,
 	})
@@ -140,7 +161,13 @@ func UserRefreshToken(c *gin.Context) {
 // UserRegister 用户注册
 func UserRegister(c *gin.Context) {
 	service := ParametersFromContext[*user.UserRegisterService](c, user.RegisterParameterCtx{})
-	c.JSON(200, service.Register(c))
+	res := service.Register(c)
+	if res.Code == 0 {
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserSignup, audit.WithContent(&types.AuditLogContent{
+			EmailTo: service.UserName,
+		}))
+	}
+	c.JSON(200, res)
 }
 
 // UserSendReset 发送密码重设邮件
@@ -163,12 +190,17 @@ func UserReset(c *gin.Context) {
 		c.Abort()
 		return
 	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogChangePassword, audit.WithUserID(hashid.FromContext(c)))
 	c.JSON(200, serializer.Response{Data: res})
 }
 
 // UserActivate 用户激活
 func UserActivate(c *gin.Context) {
-	c.JSON(200, user.ActivateUser(c))
+	res := user.ActivateUser(c)
+	if res.Code == 0 {
+		dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogUserActivated, audit.WithUserID(hashid.FromContext(c)))
+	}
+	c.JSON(200, res)
 }
 
 // UserSignOut 用户退出登录

@@ -8,9 +8,15 @@ echo "========================================"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 1. Frontend
-if [ -d "$ROOT/frontend" ]; then
-    echo "[1/3] Building frontend assets..."
-    cd "$ROOT/frontend"
+FRONTEND_DIR=""
+if [ -f "$ROOT/assets/package.json" ]; then
+    FRONTEND_DIR="$ROOT/assets"
+elif [ -f "$ROOT/frontend/package.json" ]; then
+    FRONTEND_DIR="$ROOT/frontend"
+fi
+if [ -n "$FRONTEND_DIR" ]; then
+    echo "[1/3] Building frontend assets from $FRONTEND_DIR..."
+    cd "$FRONTEND_DIR"
     if command -v pnpm &> /dev/null; then
         pnpm install
         pnpm build

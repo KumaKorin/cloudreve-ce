@@ -15,6 +15,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/auth"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
@@ -241,9 +242,13 @@ func (s *PatchUserSetting) Patch(c *gin.Context) error {
 	saveSetting := false
 
 	if s.Nick != nil {
+		oldNick := u.Nick
 		if _, err := userClient.UpdateNickname(c, u, *s.Nick); err != nil {
 			return serializer.NewError(serializer.CodeDBError, "Failed to update user nick", err)
 		}
+		dep.AuditRecorder().RecordEvent(c, types.AuditLogChangeNick, audit.WithContent(&types.AuditLogContent{
+			Exts: map[string]string{"from": oldNick, "to": *s.Nick},
+		}))
 	}
 
 	if s.Language != nil {
@@ -293,6 +298,7 @@ func (s *PatchUserSetting) Patch(c *gin.Context) error {
 		if _, err := userClient.UpdatePassword(c, u, *s.NewPassword); err != nil {
 			return serializer.NewError(serializer.CodeDBError, "Failed to update user password", err)
 		}
+		dep.AuditRecorder().RecordEvent(c, types.AuditLogChangePassword)
 	}
 
 	if s.TwoFAEnabled != nil {
@@ -314,6 +320,7 @@ func (s *PatchUserSetting) Patch(c *gin.Context) error {
 			if _, err := userClient.UpdateTwoFASecret(c, u, secret.(string)); err != nil {
 				return serializer.NewError(serializer.CodeDBError, "Failed to update user 2FA", err)
 			}
+			dep.AuditRecorder().RecordEvent(c, types.AuditLogEnable2FA)
 
 		} else {
 			if !totp.Validate(*s.TwoFACode, u.TwoFactorSecret) {
@@ -323,6 +330,7 @@ func (s *PatchUserSetting) Patch(c *gin.Context) error {
 			if _, err := userClient.UpdateTwoFASecret(c, u, ""); err != nil {
 				return serializer.NewError(serializer.CodeDBError, "Failed to update user 2FA", err)
 			}
+			dep.AuditRecorder().RecordEvent(c, types.AuditLogDisable2FA)
 
 		}
 	}

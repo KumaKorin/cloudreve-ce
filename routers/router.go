@@ -278,7 +278,18 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				controllers.FromUri[basic.GetSettingService](basic.GetSettingParamCtx{}),
 				controllers.SiteConfig,
 			)
+			// 滥用举报
+			site.POST("abuse",
+				middleware.CaptchaRequired(func(c *gin.Context) bool {
+					return dep.SettingProvider().AbuseReportCaptchaEnabled(c)
+				}),
+				controllers.FromJSON[basic.CreateAbuseReportService](basic.CreateAbuseReportParamCtx{}),
+				controllers.CreateAbuseReport,
+			)
 		}
+
+		// Token-scoped audit log archive ZIP download (token issued by admin POST /admin/event/archive)
+		v4.GET("admin/event/archive/:id", controllers.AdminDownloadEventArchive)
 
 		// User authentication
 		session := v4.Group("session")
@@ -1163,6 +1174,55 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 						middleware.RequiredScopes(types.ScopeAdminWrite),
 						controllers.FromJSON[adminsvc.BatchOAuthClientService](adminsvc.BatchOAuthClientParamCtx{}),
 						controllers.AdminBatchDeleteOAuthClient,
+					)
+				}
+
+				event := admin.Group("event")
+				{
+					event.POST("",
+						controllers.FromJSON[adminsvc.AdminListService](adminsvc.AdminListServiceParamsCtx{}),
+						controllers.AdminListEvents,
+					)
+					event.GET(":id",
+						controllers.FromUri[adminsvc.SingleEventService](adminsvc.SingleEventParamCtx{}),
+						controllers.AdminGetEvent,
+					)
+					event.POST("batch/delete",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromJSON[adminsvc.BatchDeleteEventService](adminsvc.BatchDeleteEventParamCtx{}),
+						controllers.AdminBatchDeleteEvents,
+					)
+					event.POST("cleanup",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromJSON[adminsvc.CleanupAuditLogService](adminsvc.CleanupAuditLogParamCtx{}),
+						controllers.AdminCleanupEvents,
+					)
+					event.POST("archive",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromJSON[adminsvc.ArchiveAuditLogService](adminsvc.ArchiveAuditLogParamCtx{}),
+						controllers.AdminCreateEventArchive,
+					)
+					event.GET("archive/:id/status",
+						controllers.FromUri[adminsvc.ArchiveIDParam](adminsvc.ArchiveIDParamCtx{}),
+						controllers.AdminGetEventArchiveStatus,
+					)
+					event.DELETE("archive/:id",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromUri[adminsvc.ArchiveIDParam](adminsvc.ArchiveIDParamCtx{}),
+						controllers.AdminDeleteArchivedEvents,
+					)
+				}
+
+				abuse := admin.Group("abuse")
+				{
+					abuse.POST("",
+						controllers.FromJSON[adminsvc.AdminListService](adminsvc.AdminListServiceParamsCtx{}),
+						controllers.AdminListAbuseReports,
+					)
+					abuse.POST("batch/delete",
+						middleware.RequiredScopes(types.ScopeAdminWrite),
+						controllers.FromJSON[adminsvc.BatchDeleteAbuseReportService](adminsvc.BatchDeleteAbuseReportParamCtx{}),
+						controllers.AdminBatchDeleteAbuseReports,
 					)
 				}
 

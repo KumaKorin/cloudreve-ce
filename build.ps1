@@ -13,11 +13,12 @@ Write-Host "========================================" -ForegroundColor Cyan
 $root = $PSScriptRoot
 
 # 1. Frontend Build
-$hasFrontendBuild = Test-Path "$root\frontend\build"
+$frontendDir = if (Test-Path "$root\assets\package.json") { "$root\assets" } elseif (Test-Path "$root\frontend\package.json") { "$root\frontend" } else { $null }
+$hasFrontendBuild = (Test-Path "$root\assets\build") -or (Test-Path "$root\frontend\build")
 if (($BuildFrontend -or -not $hasFrontendBuild) -and -not $SkipFrontend) {
-    if (Test-Path "$root\frontend") {
-        Write-Host "`n[1/3] Building frontend assets..." -ForegroundColor Yellow
-        Push-Location "$root\frontend"
+    if ($frontendDir) {
+        Write-Host "`n[1/3] Building frontend assets from $frontendDir..." -ForegroundColor Yellow
+        Push-Location $frontendDir
         try {
             if (Get-Command pnpm -ErrorAction SilentlyContinue) {
                 Write-Host "Running pnpm install..."
@@ -41,7 +42,7 @@ if (($BuildFrontend -or -not $hasFrontendBuild) -and -not $SkipFrontend) {
 
 # 2. Pack assets
 Write-Host "`n[2/3] Packing frontend assets into assets.zip..." -ForegroundColor Yellow
-$frontendBuildDir = if (Test-Path "$root\frontend\build") { "$root\frontend\build" } else { "$root\assets\build" }
+$frontendBuildDir = if (Test-Path "$root\assets\build") { "$root\assets\build" } else { "$root\frontend\build" }
 if (Test-Path $frontendBuildDir) {
     go run pack_assets.go
 } else {

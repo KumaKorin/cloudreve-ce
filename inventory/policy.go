@@ -172,6 +172,10 @@ func (c *storagePolicyClient) GetPolicyByID(ctx context.Context, id int) (*ent.S
 		return nil, fmt.Errorf("get storage policy: %w", err)
 	}
 
+	if err := c.mergeMultiPolicyGroups(ctx, []*ent.StoragePolicy{res}); err != nil {
+		return nil, err
+	}
+
 	// Write to cache
 	if c.cache != nil && !skipCache {
 		_ = c.cache.Set(StoragePolicyCacheKey+strconv.Itoa(id), *res, -1)
@@ -222,6 +226,10 @@ func (c *storagePolicyClient) ListPolicies(ctx context.Context, args *ListPolicy
 		return nil, err
 	}
 
+	if err := c.mergeMultiPolicyGroups(ctx, policies); err != nil {
+		return nil, err
+	}
+
 	return &ListPolicyResult{
 		PaginationResults: &PaginationResults{
 			TotalItems: total,
@@ -249,4 +257,49 @@ func withStoragePolicyEagerLoading(ctx context.Context, query *ent.StoragePolicy
 		})
 	}
 	return query
+}
+
+// mergeMultiPolicyGroups augments each policy's Edges.Groups with groups that
+// reference the policy via Group.Settings.StoragePolicies (secondary/multi-policy
+// bindings in addition to the legacy primary storage_policies foreign key).
+func (c *storagePolicyClient) mergeMultiPolicyGroups(ctx context.Context, policies []*ent.StoragePolicy) error {
+	if len(policies) == 0 {
+		return nil
+	}
+	if _, ok := ctx.Value(LoadStoragePolicyGroup{}).(bool); !ok {
+		return nil
+	}
+
+	groups, err := withGroupEagerLoading(ctx, c.client.Group.Query()).All(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to list groups for storage policy bindings: %w", err)
+	}
+
+	byPolicy := make(map[int][]*ent.Group)
+	for _, g := range groups {
+		if g.Settings == nil {
+			continue
+		}
+		for _, pid := range g.Settings.StoragePolicies {
+			byPolicy[pid] = append(byPolicy[pid], g)
+		}
+	}
+
+	for _, p := range policies {
+		extra := byPolicy[p.ID]
+		if len(extra) == 0 {
+			continue
+		}
+		seen := make(map[int]struct{}, len(p.Edges.Groups)+len(extra))
+		for _, g := range p.Edges.Groups {
+			seen[g.ID] = struct{}{}
+		}
+		for _, g := range extra {
+			if _, exists := seen[g.ID]; !exists {
+				seen[g.ID] = struct{}{}
+				p.Edges.Groups = append(p.Edges.Groups, g)
+			}
+		}
+	}
+	return nil
 }

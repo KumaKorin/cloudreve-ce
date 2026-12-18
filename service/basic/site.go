@@ -30,9 +30,10 @@ type SiteConfig struct {
 	CustomHTML     *setting.CustomHTML     `json:"custom_html,omitempty"`
 
 	// Login Section
-	LoginCaptcha     bool                `json:"login_captcha,omitempty"`
-	RegCaptcha       bool                `json:"reg_captcha,omitempty"`
-	ForgetCaptcha    bool                `json:"forget_captcha,omitempty"`
+	LoginCaptcha       bool                `json:"login_captcha,omitempty"`
+	RegCaptcha         bool                `json:"reg_captcha,omitempty"`
+	ForgetCaptcha      bool                `json:"forget_captcha,omitempty"`
+	AbuseReportCaptcha bool                `json:"abuse_report_captcha,omitempty"`
 	Authn            bool                `json:"authn,omitempty"`
 	ReCaptchaKey     string              `json:"captcha_ReCaptchaKey,omitempty"`
 	CaptchaType      setting.CaptchaType `json:"captcha_type,omitempty"`
@@ -211,8 +212,9 @@ func (s *GetSettingService) GetSiteConfig(c *gin.Context) (*SiteConfig, error) {
 		CapInstanceURL:  capCaptcha.InstanceURL,
 		CapSiteKey:      capCaptcha.SiteKey,
 		CapAssetServer:  capCaptcha.AssetServer,
-		AppPromotion:    appSetting.Promotion,
-		CustomNavItems:  customNavItems,
+		AppPromotion:       appSetting.Promotion,
+		AbuseReportCaptcha: settings.AbuseReportCaptchaEnabled(c),
+		CustomNavItems:     customNavItems,
 		CustomHTML:      customHTML,
 	}, nil
 }

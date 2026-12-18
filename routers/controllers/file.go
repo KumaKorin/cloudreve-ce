@@ -1,6 +1,11 @@
 package controllers
 
 import (
+	"strconv"
+
+	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/service/explorer"
@@ -157,6 +162,9 @@ func DeleteDirectLink(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteDirectLink, audit.WithContent(&types.AuditLogContent{
+		DirectLinkID: c.Param("id"),
+	}))
 	c.JSON(200, serializer.Response{})
 }
 
@@ -284,6 +292,10 @@ func CreateFile(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileCreate, audit.WithContent(&types.AuditLogContent{
+		OriginalName: resp.Name,
+		From:         service.Uri,
+	}))
 	c.JSON(200, serializer.Response{
 		Data: resp,
 	})
@@ -299,6 +311,10 @@ func RenameFile(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileRename, audit.WithContent(&types.AuditLogContent{
+		From:    service.Uri,
+		NewName: service.NewName,
+	}))
 	c.JSON(200, serializer.Response{
 		Data: resp,
 	})
@@ -313,6 +329,20 @@ func MoveFile(c *gin.Context) {
 		return
 	}
 
+	ev := types.AuditLogMoveTo
+	if service.Copy {
+		ev = types.AuditLogCopyTo
+	}
+	content := &types.AuditLogContent{
+		To: service.Dst,
+	}
+	if len(service.Uris) > 0 {
+		content.From = service.Uris[0]
+		if len(service.Uris) > 1 {
+			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
+		}
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
 	c.JSON(200, serializer.Response{})
 }
 
@@ -326,6 +356,18 @@ func Delete(c *gin.Context) {
 		return
 	}
 
+	ev := types.AuditLogMoveToTrash
+	if service.SkipSoftDelete {
+		ev = types.AuditLogDeleteFile
+	}
+	content := &types.AuditLogContent{}
+	if len(service.Uris) > 0 {
+		content.From = service.Uris[0]
+		if len(service.Uris) > 1 {
+			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
+		}
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
 	c.JSON(200, serializer.Response{})
 }
 
@@ -442,6 +484,9 @@ func DeleteVersion(c *gin.Context) {
 		return
 	}
 
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteVersion, audit.WithContent(&types.AuditLogContent{
+		From: service.Uri,
+	}))
 	c.JSON(200, serializer.Response{})
 }
 

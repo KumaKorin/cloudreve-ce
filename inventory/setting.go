@@ -11,6 +11,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/ent"
 	"github.com/cloudreve/Cloudreve/v4/ent/setting"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/boolset"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/util"
 	"github.com/gofrs/uuid"
@@ -778,4 +779,29 @@ func init() {
 		panic(err)
 	}
 	DefaultSettings["encrypt_master_key"] = base64.StdEncoding.EncodeToString(key)
+
+	var defaultAuditFlags boolset.BooleanSet
+	for _, ev := range []types.AuditLogType{
+		types.AuditLogServerStart,
+		types.AuditLogUserSignup,
+		types.AuditLogUserActivated,
+		types.AuditLogUserLoginFailed,
+		types.AuditLogUserLogin,
+		types.AuditLogDeleteFile,
+		types.AuditLogShare,
+		types.AuditLogDeleteShare,
+		types.AuditLogChangePassword,
+		types.AuditLogEnable2FA,
+		types.AuditLogDisable2FA,
+		types.AuditLogAddPasskey,
+		types.AuditLogRemovePasskey,
+		types.AuditLogReportAbuse,
+	} {
+		boolset.Set(ev, true, &defaultAuditFlags)
+	}
+	if s, err := defaultAuditFlags.String(); err == nil {
+		DefaultSettings["audit_enabled_flags"] = s
+	}
+	DefaultSettings["audit_record_ip"] = "1"
+	DefaultSettings["abuse_report_captcha"] = "1"
 }

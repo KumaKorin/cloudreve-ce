@@ -45,6 +45,16 @@ func Captcha(c *gin.Context) {
 	})
 }
 
+// CreateAbuseReport 提交滥用举报
+func CreateAbuseReport(c *gin.Context) {
+	service := ParametersFromContext[*basic.CreateAbuseReportService](c, basic.CreateAbuseReportParamCtx{})
+	if err := service.Submit(c); err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{})
+}
+
 // Manifest 获取manifest.json
 func Manifest(c *gin.Context) {
 	settingClient := dependency.FromContext(c).SettingProvider()

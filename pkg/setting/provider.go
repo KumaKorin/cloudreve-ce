@@ -247,6 +247,12 @@ type (
 		DisableSubAddressEmail(ctx context.Context) bool
 		// SharedWithMeMode returns the mode for "shared with me" ("link" or "acl").
 		SharedWithMeMode(ctx context.Context) SharedWithMeMode
+		// AbuseReportCaptchaEnabled returns true if abuse report captcha is enabled.
+		AbuseReportCaptchaEnabled(ctx context.Context) bool
+		// AuditEnabledFlags returns the base64-encoded BooleanSet string of enabled audit event types.
+		AuditEnabledFlags(ctx context.Context) string
+		// AuditRecordIP returns true if client IPs should be recorded in audit logs.
+		AuditRecordIP(ctx context.Context) bool
 	}
 	UseFirstSiteUrlCtxKey = struct{}
 )
@@ -906,6 +912,18 @@ func (s *settingProvider) SharedWithMeMode(ctx context.Context) SharedWithMeMode
 		return SharedWithMeModeACL
 	}
 	return SharedWithMeModeLink
+}
+
+func (s *settingProvider) AbuseReportCaptchaEnabled(ctx context.Context) bool {
+	return s.getBoolean(ctx, "abuse_report_captcha", false)
+}
+
+func (s *settingProvider) AuditEnabledFlags(ctx context.Context) string {
+	return s.getString(ctx, "audit_enabled_flags", "")
+}
+
+func (s *settingProvider) AuditRecordIP(ctx context.Context) bool {
+	return s.getBoolean(ctx, "audit_record_ip", true)
 }
 
 func (s *settingProvider) ExposeUserEmail(ctx context.Context) bool {

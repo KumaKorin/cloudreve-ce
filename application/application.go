@@ -13,6 +13,8 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/constants"
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/cache"
 	"github.com/cloudreve/Cloudreve/v4/pkg/conf"
 	"github.com/cloudreve/Cloudreve/v4/pkg/crontab"
@@ -109,6 +111,11 @@ func (s *server) Start() error {
 		s.dep.IoIntenseQueue(context.Background()).Start()
 		s.dep.RemoteDownloadQueue(context.Background()).Start()
 		s.dep.SHA256Queue(context.Background()).Start()
+
+		// Record server start audit event
+		s.dep.AuditRecorder().RecordEvent(context.Background(), types.AuditLogServerStart, audit.WithContent(&types.AuditLogContent{
+			IsSystem: true,
+		}))
 
 		// Start cron jobs
 		c, err := crontab.NewCron(context.Background(), s.dep)
