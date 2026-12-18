@@ -1,0 +1,344 @@
+From b714c584ee4613b7335014223081b9468a2552f2 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 05:52:52 +0800
+Subject: [PATCH] feat: add file activities endpoint and audit file IDs
+
+---
+ inventory/auditlog.go          |  17 +++
+ routers/controllers/file.go    |  41 +++++--
+ routers/router.go              |   6 +
+ service/explorer/activities.go | 200 +++++++++++++++++++++++++++++++++
+ 4 files changed, 256 insertions(+), 8 deletions(-)
+ create mode 100644 service/explorer/activities.go
+
+diff --git a/inventory/auditlog.go b/inventory/auditlog.go
+index 6b4e76c..0743142 100644
+--- a/inventory/auditlog.go
++++ b/inventory/auditlog.go
+@@ -61,6 +61,8 @@ type (
+ 		DeleteBy(ctx context.Context, args *DeleteAuditLogArgs) (int, error)
+ 		// ListBatchForArchive returns up to limit audit logs strictly after afterID matching the range and categories.
+ 		ListBatchForArchive(ctx context.Context, notBefore, notAfter time.Time, categories []int, afterID int, limit int) ([]*ent.AuditLog, error)
++		// ListByFile returns cursor-paginated audit logs for a specific file ID.
++		ListByFile(ctx context.Context, fileID int, types []int, userID *int, beforeID int, limit int) ([]*ent.AuditLog, error)
+ 	}
+ )
+ 
+@@ -224,3 +226,18 @@ func (c *auditLogClient) ListBatchForArchive(ctx context.Context, notBefore, not
+ 	}
+ 	return q.Order(auditlog.ByID(sql.OrderAsc())).Limit(limit).All(ctx)
+ }
++
++func (c *auditLogClient) ListByFile(ctx context.Context, fileID int, types []int, userID *int, beforeID int, limit int) ([]*ent.AuditLog, error) {
++	q := c.client.AuditLog.Query().
++		Where(auditlog.FileID(fileID))
++	if len(types) > 0 {
++		q.Where(auditlog.TypeIn(types...))
++	}
++	if userID != nil && *userID > 0 {
++		q.Where(auditlog.UserID(*userID))
++	}
++	if beforeID > 0 {
++		q.Where(auditlog.IDLT(beforeID))
++	}
++	return q.Order(auditlog.ByID(sql.OrderDesc())).Limit(limit).All(ctx)
++}
+diff --git a/routers/controllers/file.go b/routers/controllers/file.go
+index 24e3d42..1793b1e 100644
+--- a/routers/controllers/file.go
++++ b/routers/controllers/file.go
+@@ -6,6 +6,7 @@ import (
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
++	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
+ 	"github.com/cloudreve/Cloudreve/v4/service/explorer"
+@@ -292,10 +293,17 @@ func CreateFile(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileCreate, audit.WithContent(&types.AuditLogContent{
+-		OriginalName: resp.Name,
+-		From:         service.Uri,
+-	}))
++	opts := []audit.Option{
++		audit.WithContent(&types.AuditLogContent{
++			Category:     int(types.AuditLogFileCreate),
++			OriginalName: resp.Name,
++			From:         service.Uri,
++		}),
++	}
++	if fid, err := dependency.FromContext(c).HashIDEncoder().Decode(resp.ID, hashid.FileID); err == nil && fid > 0 {
++		opts = append(opts, audit.WithFileID(fid))
++	}
++	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileCreate, opts...)
+ 	c.JSON(200, serializer.Response{
+ 		Data: resp,
+ 	})
+@@ -311,10 +319,17 @@ func RenameFile(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileRename, audit.WithContent(&types.AuditLogContent{
+-		From:    service.Uri,
+-		NewName: service.NewName,
+-	}))
++	opts := []audit.Option{
++		audit.WithContent(&types.AuditLogContent{
++			Category: int(types.AuditLogFileRename),
++			From:     service.Uri,
++			NewName:  service.NewName,
++		}),
++	}
++	if fid, err := dependency.FromContext(c).HashIDEncoder().Decode(resp.ID, hashid.FileID); err == nil && fid > 0 {
++		opts = append(opts, audit.WithFileID(fid))
++	}
++	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileRename, opts...)
+ 	c.JSON(200, serializer.Response{
+ 		Data: resp,
+ 	})
+@@ -490,6 +505,16 @@ func DeleteVersion(c *gin.Context) {
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
++func GetFileActivities(c *gin.Context) {
++	service := ParametersFromContext[*explorer.FileActivitiesService](c, explorer.FileActivitiesParamCtx{})
++	res, err := service.List(c)
++	if err != nil {
++		c.JSON(200, serializer.Err(c, err))
++		return
++	}
++	c.JSON(200, serializer.Response{Data: res})
++}
++
+ func PatchView(c *gin.Context) {
+ 	service := ParametersFromContext[*explorer.PatchViewService](c, explorer.PatchViewParameterCtx{})
+ 	err := service.Patch(c)
+diff --git a/routers/router.go b/routers/router.go
+index 26c8447..2288cfd 100644
+--- a/routers/router.go
++++ b/routers/router.go
+@@ -773,6 +773,12 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
+ 				controllers.FromQuery[explorer.GetFileInfoService](explorer.GetFileInfoParameterCtx{}),
+ 				controllers.GetFileInfo,
+ 			)
++			// Get file activities
++			file.GET("activities",
++				middleware.LoginRequired(),
++				controllers.FromQuery[explorer.FileActivitiesService](explorer.FileActivitiesParamCtx{}),
++				controllers.GetFileActivities,
++			)
+ 			// Version management
+ 			version := file.Group("version", middleware.RequiredScopes(types.ScopeFilesWrite))
+ 			{
+diff --git a/service/explorer/activities.go b/service/explorer/activities.go
+new file mode 100644
+index 0000000..d68e491
+--- /dev/null
++++ b/service/explorer/activities.go
+@@ -0,0 +1,200 @@
++package explorer
++
++import (
++	"fmt"
++	"strconv"
++	"time"
++
++	"github.com/cloudreve/Cloudreve/v4/application/dependency"
++	"github.com/cloudreve/Cloudreve/v4/ent"
++	"github.com/cloudreve/Cloudreve/v4/ent/schema"
++	"github.com/cloudreve/Cloudreve/v4/ent/user"
++	"github.com/cloudreve/Cloudreve/v4/inventory"
++	"github.com/cloudreve/Cloudreve/v4/inventory/types"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
++	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
++	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
++	"github.com/gin-gonic/gin"
++)
++
++type (
++	FileActivitiesService struct {
++		Uri           string `form:"uri" binding:"required"`
++		PageSize      int    `form:"page_size"`
++		NextPageToken string `form:"next_page_token"`
++		Filter        string `form:"filter"`
++	}
++	FileActivitiesParamCtx struct{}
++
++	FileActivityUser struct {
++		ID        string    `json:"id"`
++		Nickname  string    `json:"nickname"`
++		CreatedAt time.Time `json:"created_at"`
++	}
++
++	FileActivityItem struct {
++		ID        string                 `json:"id"`
++		CreatedAt time.Time              `json:"created_at"`
++		Content   *types.AuditLogContent `json:"content"`
++		User      *FileActivityUser      `json:"user,omitempty"`
++		VersionID string                 `json:"version_id,omitempty"`
++	}
++
++	FileActivitiesResponse struct {
++		Activities []FileActivityItem           `json:"activities"`
++		Pagination *inventory.PaginationResults `json:"pagination"`
++	}
++)
++
++var (
++	activityUpdateTypes = []int{
++		int(types.AuditLogFileCreate),
++		int(types.AuditLogFileImported),
++		int(types.AuditLogFileRename),
++		int(types.AuditLogSetFilePermission),
++		int(types.AuditLogEntityUploaded),
++		int(types.AuditLogCopyFrom),
++		int(types.AuditLogCopyTo),
++		int(types.AuditLogMoveTo),
++		int(types.AuditLogMoveToTrash),
++		int(types.AuditLogDeleteFile),
++		int(types.AuditLogSetCurrentVersion),
++		int(types.AuditLogDeleteVersion),
++		int(types.AuditLogUpdateMetadata),
++		int(types.AuditLogMount),
++		int(types.AuditLogRelocate),
++		int(types.AuditLogCreateArchive),
++		int(types.AuditLogExtractArchive),
++		int(types.AuditLogShare),
++		int(types.AuditLogEditShare),
++		int(types.AuditLogDeleteShare),
++	}
++	activityReadTypes = []int{
++		int(types.AuditLogEntityDownloaded),
++		int(types.AuditLogGetDirectLink),
++		int(types.AuditLogThumbGenerated),
++	}
++)
++
++func (s *FileActivitiesService) List(c *gin.Context) (*FileActivitiesResponse, error) {
++	dep := dependency.FromContext(c)
++	requester := inventory.UserFromContext(c)
++	m := manager.NewFileManager(dep, requester)
++	defer m.Recycle()
++
++	uri, err := fs.NewUriFromString(s.Uri)
++	if err != nil {
++		return nil, serializer.NewError(serializer.CodeParamErr, "unknown uri", err)
++	}
++
++	target, err := m.Get(c, uri, dbfs.WithNotRoot())
++	if err != nil {
++		return nil, fmt.Errorf("failed to get file: %w", err)
++	}
++
++	pageSize := s.PageSize
++	if pageSize <= 0 || pageSize > 100 {
++		pageSize = 20
++	}
++
++	var beforeID int
++	if s.NextPageToken != "" {
++		if id, err := strconv.Atoi(s.NextPageToken); err == nil && id > 0 {
++			beforeID = id
++		}
++	}
++
++	var filterTypes []int
++	var filterUserID *int
++	switch s.Filter {
++	case "updates":
++		filterTypes = activityUpdateTypes
++	case "reads":
++		filterTypes = activityReadTypes
++	case "my":
++		if requester != nil && requester.ID > 0 {
++			uid := requester.ID
++			filterUserID = &uid
++		}
++	}
++
++	// Fetch one extra record to determine whether another page exists.
++	rows, err := dep.AuditLogClient().ListByFile(c, target.ID(), filterTypes, filterUserID, beforeID, pageSize+1)
++	if err != nil {
++		return nil, serializer.NewError(serializer.CodeDBError, "Failed to query file activities", err)
++	}
++
++	hasMore := len(rows) > pageSize
++	if hasMore {
++		rows = rows[:pageSize]
++	}
++
++	userIDSet := make(map[int]struct{})
++	for _, r := range rows {
++		if r.UserID != nil && *r.UserID > 0 {
++			userIDSet[*r.UserID] = struct{}{}
++		}
++	}
++	userIDs := make([]int, 0, len(userIDSet))
++	for id := range userIDSet {
++		userIDs = append(userIDs, id)
++	}
++
++	usersMap := make(map[int]*ent.User)
++	if len(userIDs) > 0 {
++		queryCtx := schema.SkipSoftDelete(c)
++		if users, err := dep.DBClient().User.Query().Where(user.IDIn(userIDs...)).All(queryCtx); err == nil {
++			for _, u := range users {
++				usersMap[u.ID] = u
++			}
++		}
++	}
++
++	hasher := dep.HashIDEncoder()
++	items := make([]FileActivityItem, 0, len(rows))
++	for _, r := range rows {
++		content := &types.AuditLogContent{Category: r.Type}
++		if r.Content != nil {
++			cp := *r.Content
++			cp.Category = r.Type
++			// Strip sensitive network metadata from user-facing activity feed.
++			cp.UserAgent = ""
++			content = &cp
++		}
++
++		item := FileActivityItem{
++			ID:        strconv.Itoa(r.ID),
++			CreatedAt: r.CreatedAt,
++			Content:   content,
++		}
++		if r.EntityID != nil && *r.EntityID > 0 {
++			item.VersionID = strconv.Itoa(*r.EntityID)
++		}
++		if r.UserID != nil {
++			if u, ok := usersMap[*r.UserID]; ok {
++				item.User = &FileActivityUser{
++					ID:        hashid.EncodeUserID(hasher, u.ID),
++					Nickname:  u.Nick,
++					CreatedAt: u.CreatedAt,
++				}
++			}
++		}
++		items = append(items, item)
++	}
++
++	var nextToken string
++	if hasMore && len(rows) > 0 {
++		nextToken = strconv.Itoa(rows[len(rows)-1].ID)
++	}
++
++	return &FileActivitiesResponse{
++		Activities: items,
++		Pagination: &inventory.PaginationResults{
++			PageSize:      pageSize,
++			NextPageToken: nextToken,
++			IsCursor:      true,
++		},
++	}, nil
++}
+-- 
+2.52.0.windows.1
+

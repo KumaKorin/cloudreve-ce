@@ -1,0 +1,939 @@
+From a7183a7b817a53212aae693f183d0b4e2e99a538 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 05:52:42 +0800
+Subject: [PATCH] feat: add file activity sidebar tab and polish admin
+ event/abuse UI
+
+---
+ public/locales/en-US/application.json         |   8 +-
+ public/locales/zh-CN/application.json         |   8 +-
+ src/api/api.ts                                |   8 +
+ src/api/explorer.ts                           |  45 +++
+ .../Admin/AbuseReport/AbuseReportList.tsx     |  52 ++--
+ src/component/Admin/Event/EventList.tsx       | 267 ++++++++++------
+ .../FileManager/Sidebar/Activity.tsx          | 288 ++++++++++++++++++
+ .../FileManager/Sidebar/SidebarContent.tsx    |  23 +-
+ 8 files changed, 582 insertions(+), 117 deletions(-)
+ create mode 100644 src/component/FileManager/Sidebar/Activity.tsx
+
+diff --git a/public/locales/en-US/application.json b/public/locales/en-US/application.json
+index beb6971..8496c94 100644
+--- a/public/locales/en-US/application.json
++++ b/public/locales/en-US/application.json
+@@ -506,7 +506,13 @@
+     "logCreateArchive": "Added to archive file <0></0>",
+     "logExtractArchive": "Extracted to <0></0>",
+     "myPermissions": "My permissions",
+-    "inheritedFromParent": "(Inherited from parent)"
++    "inheritedFromParent": "(Inherited from parent)",
++    "activityFilterUpdates": "Updates",
++    "activityFilterReads": "Reads",
++    "activityFilterMy": "My activities",
++    "systemActor": "System",
++    "noActivities": "No activities yet",
++    "loadMoreActivities": "Load more"
+   },
+   "modals": {
+     "includePasswordInShareLink": "Include password in share link",
+diff --git a/public/locales/zh-CN/application.json b/public/locales/zh-CN/application.json
+index 90bb2c7..4d9188f 100644
+--- a/public/locales/zh-CN/application.json
++++ b/public/locales/zh-CN/application.json
+@@ -506,7 +506,13 @@
+     "logCreateArchive": "添加到压缩文件 <0></0>",
+     "logExtractArchive": "解压缩至 <0></0>",
+     "myPermissions": "我的权限",
+-    "inheritedFromParent": "(跟随父目录)"
++    "inheritedFromParent": "(跟随父目录)",
++    "activityFilterUpdates": "更新",
++    "activityFilterReads": "读取",
++    "activityFilterMy": "我的操作",
++    "systemActor": "系统",
++    "noActivities": "暂无活动记录",
++    "loadMoreActivities": "加载更多"
+   },
+   "modals": {
+     "includePasswordInShareLink": "在链接中包含密码",
+diff --git a/src/api/api.ts b/src/api/api.ts
+index e6694ce..99db3c9 100644
+--- a/src/api/api.ts
++++ b/src/api/api.ts
+@@ -61,6 +61,8 @@ import {
+   DeleteFileService,
+   DeleteUploadSessionService,
+   DirectLink,
++  FileActivitiesResponse,
++  FileActivitiesService,
+   FileResponse,
+   FileThumbResponse,
+   FileUpdateService,
+@@ -2415,6 +2417,12 @@ export function getAbuseReportList(args: AdminListService): ThunkResponse<AdminL
+   };
+ }
+ 
++export function getFileActivities(req: FileActivitiesService): ThunkResponse<FileActivitiesResponse> {
++  return async (dispatch) => {
++    return await dispatch(send(`/file/activities`, { method: "GET", params: req }, { ...defaultOpts }));
++  };
++}
++
+ export function batchDeleteAbuseReports(args: BatchIDService): ThunkResponse<void> {
+   return async (dispatch) => {
+     return await dispatch(send(`/admin/abuse/batch/delete`, { method: "POST", data: args }, { ...defaultOpts }));
+diff --git a/src/api/explorer.ts b/src/api/explorer.ts
+index 6565a8a..1a25648 100644
+--- a/src/api/explorer.ts
++++ b/src/api/explorer.ts
+@@ -400,6 +400,51 @@ export interface VersionControlService {
+   version: string;
+ }
+ 
++export interface LogEntry {
++  category: number;
++  failed?: boolean;
++  error?: string;
++  user_agent?: string;
++  is_system?: boolean;
++  email_to?: string;
++  email_title?: string;
++  original_name?: string;
++  new_name?: string;
++  from?: string;
++  to?: string;
++  entity_create_time?: string;
++  storage_policy?: string;
++  storage_policy_id?: string;
++  direct_link_id?: string;
++}
++
++export interface FileActivity {
++  content: LogEntry;
++  created_at: string;
++  user?: User;
++  id: string;
++  version_id?: string;
++}
++
++export interface FileActivitiesResponse {
++  activities: FileActivity[];
++  pagination: PaginationResults;
++}
++
++export interface FileActivitiesService {
++  uri: string;
++  page_size?: number;
++  next_page_token?: string;
++  filter?: string;
++}
++
++export const FileActivityFilter = {
++  all: "",
++  updates: "updates",
++  reads: "reads",
++  my: "my",
++};
++
+ export const AuditLogType = {
+   server_start: 0,
+   user_signup: 1,
+diff --git a/src/component/Admin/AbuseReport/AbuseReportList.tsx b/src/component/Admin/AbuseReport/AbuseReportList.tsx
+index a90ac4e..78e8ac4 100644
+--- a/src/component/Admin/AbuseReport/AbuseReportList.tsx
++++ b/src/component/Admin/AbuseReport/AbuseReportList.tsx
+@@ -174,6 +174,7 @@ const AbuseReportList = () => {
+         <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", rowGap: 1 }} alignItems="center">
+           <Badge badgeContent={activeFilterCount} color="primary">
+             <SecondaryButton
++              variant="contained"
+               startIcon={<Filter />}
+               {...bindTrigger(filterPopupState)}
+               onClick={(e) => {
+@@ -184,20 +185,22 @@ const AbuseReportList = () => {
+               {t("user.filter")}
+             </SecondaryButton>
+           </Badge>
+-          <SecondaryButton startIcon={<ArrowSync />} onClick={fetchReports} disabled={loading}>
++          <SecondaryButton variant="contained" startIcon={<ArrowSync />} onClick={fetchReports} disabled={loading}>
+             {t("policy.refresh")}
+           </SecondaryButton>
+           {selected.length > 0 && (
+-            <Button
+-              variant="contained"
+-              color="error"
+-              size="small"
+-              startIcon={<Delete />}
+-              disabled={deleteLoading}
+-              onClick={() => handleDeleteReports([...selected])}
+-            >
+-              {t("abuseReport.deleteXAbuseReports", { num: selected.length })}
+-            </Button>
++            <>
++              <Divider orientation="vertical" flexItem />
++              <Button
++                variant="contained"
++                color="error"
++                startIcon={<Delete />}
++                disabled={deleteLoading}
++                onClick={() => handleDeleteReports([...selected])}
++              >
++                {t("abuseReport.deleteXAbuseReports", { num: selected.length })}
++              </Button>
++            </>
+           )}
+         </Stack>
+ 
+@@ -448,19 +451,22 @@ const AbuseReportList = () => {
+                   ))}
+             </TableBody>
+           </Table>
+-          <Divider />
+-          <TablePagination
+-            totalItems={count}
+-            page={pageInt}
+-            rowsPerPage={pageSizeInt}
+-            rowsPerPageOptions={[10, 25, 50, 100]}
+-            onChange={(_, p) => setPage(Math.max(1, p).toString())}
+-            onRowsPerPageChange={(size) => {
+-              setPageSize(size.toString());
+-              setPage("1");
+-            }}
+-          />
+         </TableContainer>
++        {count > 0 && (
++          <Box sx={{ mt: 1 }}>
++            <TablePagination
++              totalItems={count}
++              page={pageInt}
++              rowsPerPage={pageSizeInt}
++              rowsPerPageOptions={[10, 25, 50, 100, 200, 500]}
++              onChange={(_, p) => setPage(Math.max(1, p).toString())}
++              onRowsPerPageChange={(size) => {
++                setPageSize(size.toString());
++                setPage("1");
++              }}
++            />
++          </Box>
++        )}
+ 
+         <UserDialog open={!!userDialogID} userID={userDialogID} onClose={() => setUserDialogID(undefined)} />
+         <ShareDialog open={!!shareDialogID} shareID={shareDialogID} onClose={() => setShareDialogID(undefined)} />
+diff --git a/src/component/Admin/Event/EventList.tsx b/src/component/Admin/Event/EventList.tsx
+index f0b774e..4106994 100644
+--- a/src/component/Admin/Event/EventList.tsx
++++ b/src/component/Admin/Event/EventList.tsx
+@@ -7,6 +7,7 @@ import {
+   Container,
+   DialogContent,
+   Divider,
++  Grid2 as Grid,
+   IconButton,
+   Link,
+   Popover,
+@@ -30,7 +31,7 @@ import dayjs from "dayjs";
+ import { bindPopover, bindTrigger, usePopupState } from "material-ui-popup-state/hooks";
+ import { enqueueSnackbar } from "notistack";
+ import { useQueryState } from "nuqs";
+-import { useCallback, useEffect, useMemo, useState } from "react";
++import { useCallback, useEffect, useMemo, useState, lazy, Suspense } from "react";
+ import { useTranslation } from "react-i18next";
+ import {
+   batchDeleteAuditLogs,
+@@ -41,12 +42,14 @@ import {
+   sendCleanupAuditLog,
+ } from "../../../api/api";
+ import { AdminListService, ArchiveAuditLogResponse, AuditLog } from "../../../api/dashboard";
++import { FileType } from "../../../api/explorer";
+ import { useAppDispatch } from "../../../redux/hooks";
+ import { confirmOperation } from "../../../redux/thunks/dialog";
+-import { formatLocalTime } from "../../../util/datetime";
++import FacebookCircularProgress from "../../Common/CircularProgress";
+ import {
+   DenseFilledTextField,
+   NoWrapTableCell,
++  NoWrapTypography,
+   SecondaryButton,
+   SquareChip,
+   StyledTableContainerPaper,
+@@ -54,6 +57,7 @@ import {
+ import TimeBadge from "../../Common/TimeBadge";
+ import UserAvatar from "../../Common/User/UserAvatar";
+ import DraggableDialog from "../../Dialogs/DraggableDialog";
++import FileTypeIcon from "../../FileManager/Explorer/FileTypeIcon";
+ import ArrowSync from "../../Icons/ArrowSync";
+ import Broom from "../../Icons/Broom";
+ import Filter from "../../Icons/Filter";
+@@ -69,6 +73,8 @@ import { OrderByQuery, OrderDirectionQuery, PageQuery, PageSizeQuery } from "../
+ import UserDialog from "../User/UserDialog/UserDialog";
+ import EventTypeSelector from "./EventTypeSelector";
+ 
++const MonacoEditor = lazy(() => import("../../Viewers/CodeViewer/MonacoEditor"));
++
+ const summarizeEvent = (ev: AuditLog, t: (key: string, opts?: Record<string, unknown>) => string): string => {
+   const c = ev.content;
+   if (c?.failed && c.error) {
+@@ -295,6 +301,7 @@ const EventList = () => {
+         <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", rowGap: 1 }} alignItems="center">
+           <Badge badgeContent={activeFilterCount} color="primary">
+             <SecondaryButton
++              variant="contained"
+               startIcon={<Filter />}
+               {...bindTrigger(filterPopupState)}
+               onClick={(e) => {
+@@ -305,10 +312,11 @@ const EventList = () => {
+               {t("user.filter")}
+             </SecondaryButton>
+           </Badge>
+-          <SecondaryButton startIcon={<Broom />} onClick={() => setCleanupOpen(true)}>
++          <SecondaryButton variant="contained" startIcon={<Broom />} onClick={() => setCleanupOpen(true)}>
+             {t("event.cleanup")}
+           </SecondaryButton>
+           <SecondaryButton
++            variant="contained"
+             startIcon={<Download fontSize="small" />}
+             onClick={() => {
+               setArchiveAfter(dayjs());
+@@ -317,22 +325,37 @@ const EventList = () => {
+           >
+             {t("event.archive")}
+           </SecondaryButton>
+-          <SecondaryButton startIcon={<ArrowSync />} onClick={fetchLogs} disabled={loading}>
++          <SecondaryButton variant="contained" startIcon={<ArrowSync />} onClick={fetchLogs} disabled={loading}>
+             {t("policy.refresh")}
+           </SecondaryButton>
+-          {selected.length > 0 && (
++          {selected.length > 0 && !isMobile && (
++            <>
++              <Divider orientation="vertical" flexItem />
++              <Button
++                variant="contained"
++                color="error"
++                startIcon={<Delete />}
++                disabled={deleteLoading}
++                onClick={() => handleDeleteIds([...selected])}
++              >
++                {t("event.deleteXEvents", { num: selected.length })}
++              </Button>
++            </>
++          )}
++        </Stack>
++        {isMobile && selected.length > 0 && (
++          <Stack direction="row" spacing={1} sx={{ mb: 2 }}>
+             <Button
+               variant="contained"
+               color="error"
+-              size="small"
+               startIcon={<Delete />}
+               disabled={deleteLoading}
+               onClick={() => handleDeleteIds([...selected])}
+             >
+               {t("event.deleteXEvents", { num: selected.length })}
+             </Button>
+-          )}
+-        </Stack>
++          </Stack>
++        )}
+ 
+         <Popover
+           {...bindPopover(filterPopupState)}
+@@ -546,101 +569,167 @@ const EventList = () => {
+                   ))}
+             </TableBody>
+           </Table>
+-          <Divider />
+-          <TablePagination
+-            totalItems={count}
+-            page={pageInt}
+-            rowsPerPage={pageSizeInt}
+-            rowsPerPageOptions={[10, 25, 50, 100]}
+-            onChange={(_, p) => setPage(Math.max(1, p).toString())}
+-            onRowsPerPageChange={(size) => {
+-              setPageSize(size.toString());
+-              setPage("1");
+-            }}
+-          />
+         </TableContainer>
++        {count > 0 && (
++          <Box sx={{ mt: 1 }}>
++            <TablePagination
++              totalItems={count}
++              page={pageInt}
++              rowsPerPage={pageSizeInt}
++              rowsPerPageOptions={[10, 25, 50, 100, 200, 500]}
++              onChange={(_, p) => setPage(Math.max(1, p).toString())}
++              onRowsPerPageChange={(size) => {
++                setPageSize(size.toString());
++                setPage("1");
++              }}
++            />
++          </Box>
++        )}
+ 
+         {/* Detail Dialog */}
+         <DraggableDialog
+           title={t("event.eventDialogTitle")}
+-          dialogProps={{ open: !!detailEvent, onClose: () => setDetailEvent(null), maxWidth: "sm", fullWidth: true }}
++          dialogProps={{ open: !!detailEvent, onClose: () => setDetailEvent(null), maxWidth: "md", fullWidth: true }}
+           showActions={false}
+           showCancel={false}
+         >
+           {detailEvent && (
+             <DialogContent dividers>
+-              <Stack spacing={1.5}>
+-                <Typography variant="body2">
+-                  <strong>{t("event.type")}: </strong>
+-                  {t(`settings.event.${getEventName(detailEvent.type ?? 0)}`, {
+-                    defaultValue: getEventName(detailEvent.type ?? 0),
+-                  })}{" "}
+-                  (#{detailEvent.type})
+-                </Typography>
+-                <Typography variant="body2">
+-                  <strong>{t("event.datetime")}: </strong>
+-                  {formatLocalTime(detailEvent.created_at ?? "")}
+-                </Typography>
+-                <Typography variant="body2">
+-                  <strong>{t("event.ip")}: </strong>
+-                  {detailEvent.ip || "-"}
+-                </Typography>
+-                <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
+-                  <strong>{t("event.correlationId")}: </strong>
+-                  {detailEvent.correlation_id || "-"}
+-                </Typography>
+-                <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
+-                  <strong>{t("event.userAgent")}: </strong>
+-                  {detailEvent.content?.user_agent || "-"}
+-                </Typography>
+-                {detailEvent.edges?.user && (
+-                  <Typography variant="body2">
+-                    <strong>{t("event.linkedUser")}: </strong>
+-                    <Link component="button" onClick={() => setUserDialogID(detailEvent.edges.user!.id)}>
+-                      {detailEvent.edges.user.nick} (#{detailEvent.edges.user.id})
+-                    </Link>
++              <Grid container spacing={isMobile ? 2 : 3} alignItems="stretch">
++                <SettingForm title="ID" noContainer lgWidth={2}>
++                  <Typography variant="body2" color="text.secondary">
++                    {detailEvent.id}
++                  </Typography>
++                </SettingForm>
++                <SettingForm title={t("event.type")} noContainer lgWidth={2}>
++                  <Typography variant="body2" color="text.secondary">
++                    {t(`settings.event.${getEventName(detailEvent.type ?? 0)}`, {
++                      defaultValue: getEventName(detailEvent.type ?? 0),
++                    })}
++                  </Typography>
++                </SettingForm>
++                <SettingForm title={t("event.ip")} noContainer lgWidth={2}>
++                  <Typography
++                    variant="body2"
++                    color="text.secondary"
++                    sx={{ wordBreak: "keep-all", overflowWrap: "break-word" }}
++                  >
++                    {detailEvent.ip || "-"}
+                   </Typography>
+-                )}
+-                {detailEvent.edges?.file && (
+-                  <Typography variant="body2">
+-                    <strong>{t("event.linkedFile")}: </strong>
+-                    <Link component="button" onClick={() => setFileDialogID(detailEvent.edges.file!.id)}>
+-                      {detailEvent.edges.file.name} (#{detailEvent.edges.file.id})
+-                    </Link>
++                </SettingForm>
++                <SettingForm title={t("event.datetime")} noContainer lgWidth={2}>
++                  <Typography variant="body2" color="text.secondary">
++                    <TimeBadge datetime={detailEvent.created_at ?? ""} variant="inherit" timeAgoThreshold={0} />
+                   </Typography>
+-                )}
+-                {detailEvent.edges?.entity && (
+-                  <Typography variant="body2">
+-                    <strong>{t("event.linkedEntity")}: </strong>
+-                    <Link component="button" onClick={() => setEntityDialogID(detailEvent.edges.entity!.id)}>
+-                      #{detailEvent.edges.entity.id}
+-                    </Link>
++                </SettingForm>
++                <SettingForm title={t("event.correlationId")} noContainer lgWidth={4}>
++                  <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
++                    {detailEvent.correlation_id || "-"}
++                  </Typography>
++                </SettingForm>
++                <SettingForm title={t("event.linkedUser")} noContainer lgWidth={4}>
++                  <NoWrapTypography variant="body2" color="text.secondary">
++                    {detailEvent.edges?.user ? (
++                      <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
++                        <UserAvatar
++                          sx={{ width: 24, height: 24 }}
++                          overwriteTextSize
++                          user={{
++                            id: detailEvent.user_hash_id ?? "",
++                            nickname: detailEvent.edges.user.nick ?? "",
++                            created_at: detailEvent.edges.user.created_at ?? "",
++                          }}
++                        />
++                        <NoWrapTypography variant="inherit">
++                          <Link
++                            component="button"
++                            underline="hover"
++                            onClick={() => setUserDialogID(detailEvent.edges.user!.id)}
++                            sx={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
++                          >
++                            {detailEvent.edges.user.nick}
++                          </Link>
++                        </NoWrapTypography>
++                      </Box>
++                    ) : (
++                      "-"
++                    )}
++                  </NoWrapTypography>
++                </SettingForm>
++                <SettingForm title={t("event.linkedFile")} noContainer lgWidth={4}>
++                  <Typography variant="body2" color="text.secondary">
++                    {detailEvent.edges?.file ? (
++                      <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
++                        <FileTypeIcon name={detailEvent.edges.file.name ?? ""} fileType={FileType.file} />
++                        <NoWrapTypography variant="inherit">
++                          <Link
++                            component="button"
++                            underline="hover"
++                            onClick={() => setFileDialogID(detailEvent.edges.file!.id)}
++                            sx={{ whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}
++                          >
++                            {detailEvent.edges.file.name}
++                          </Link>
++                        </NoWrapTypography>
++                      </Box>
++                    ) : (
++                      "-"
++                    )}
++                  </Typography>
++                </SettingForm>
++                <SettingForm title={t("event.linkedEntity")} noContainer lgWidth={2}>
++                  <Typography variant="body2" color="text.secondary">
++                    {detailEvent.edges?.entity ? (
++                      <Link
++                        component="button"
++                        underline="hover"
++                        onClick={() => setEntityDialogID(detailEvent.edges.entity!.id)}
++                      >
++                        #{detailEvent.edges.entity.id}
++                      </Link>
++                    ) : (
++                      "-"
++                    )}
++                  </Typography>
++                </SettingForm>
++                <SettingForm title={t("event.linkedShare")} noContainer lgWidth={2}>
++                  <Typography variant="body2" color="text.secondary">
++                    {detailEvent.edges?.share ? (
++                      <Link
++                        component="button"
++                        underline="hover"
++                        onClick={() => setShareDialogID(detailEvent.edges.share!.id)}
++                      >
++                        #{detailEvent.edges.share.id}
++                      </Link>
++                    ) : (
++                      "-"
++                    )}
+                   </Typography>
+-                )}
+-                {detailEvent.edges?.share && (
+-                  <Typography variant="body2">
+-                    <strong>{t("event.linkedShare")}: </strong>
+-                    <Link component="button" onClick={() => setShareDialogID(detailEvent.edges.share!.id)}>
+-                      #{detailEvent.edges.share.id}
+-                    </Link>
++                </SettingForm>
++                <SettingForm title={t("event.userAgent")} noContainer lgWidth={12}>
++                  <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
++                    {detailEvent.content?.user_agent || "-"}
+                   </Typography>
+-                )}
+-                <Divider />
+-                <Typography variant="subtitle2">{t("event.rawContent")}</Typography>
+-                <Box
+-                  component="pre"
+-                  sx={{
+-                    p: 1.5,
+-                    borderRadius: 1,
+-                    bgcolor: "action.hover",
+-                    fontSize: "0.75rem",
+-                    overflowX: "auto",
+-                    m: 0,
+-                  }}
+-                >
+-                  {JSON.stringify(detailEvent.content ?? {}, null, 2)}
+-                </Box>
+-              </Stack>
++                </SettingForm>
++                <SettingForm title={t("event.rawContent")} noContainer lgWidth={12}>
++                  <Suspense fallback={<FacebookCircularProgress />}>
++                    <MonacoEditor
++                      theme={theme.palette.mode === "dark" ? "vs-dark" : "vs"}
++                      language="json"
++                      value={JSON.stringify(detailEvent, null, 4)}
++                      height="400px"
++                      minHeight="400px"
++                      options={{
++                        wordWrap: "on",
++                        minimap: { enabled: false },
++                        scrollBeyondLastLine: false,
++                        readOnly: true,
++                      }}
++                    />
++                  </Suspense>
++                </SettingForm>
++              </Grid>
+             </DialogContent>
+           )}
+         </DraggableDialog>
+diff --git a/src/component/FileManager/Sidebar/Activity.tsx b/src/component/FileManager/Sidebar/Activity.tsx
+new file mode 100644
+index 0000000..0a2f0be
+--- /dev/null
++++ b/src/component/FileManager/Sidebar/Activity.tsx
+@@ -0,0 +1,288 @@
++import { Box, Button, Link, List, ListItem, ListItemAvatar, ListItemText, Skeleton, Typography } from "@mui/material";
++import { useCallback, useEffect, useState } from "react";
++import { Trans, useTranslation } from "react-i18next";
++import { getFileActivities } from "../../../api/api.ts";
++import { AuditLogType, FileActivity, FileActivityFilter, FileResponse, FileType } from "../../../api/explorer.ts";
++import { setVersionControlDialog } from "../../../redux/globalStateSlice.ts";
++import { useAppDispatch } from "../../../redux/hooks.ts";
++import { DenseSelect } from "../../Common/StyledComponents.tsx";
++import TimeBadge from "../../Common/TimeBadge.tsx";
++import UserAvatar, { AnonymousUser } from "../../Common/User/UserAvatar.tsx";
++import { SquareMenuItem } from "../ContextMenu/ContextMenu.tsx";
++import FileBadge from "../FileBadge.tsx";
++
++export interface ActivityPanelProps {
++  target: FileResponse;
++}
++
++const ActivityMessage = ({
++  activity,
++  file,
++  onVersionClick,
++}: {
++  activity: FileActivity;
++  file?: FileResponse;
++  onVersionClick?: (id: number) => void;
++}) => {
++  const { t } = useTranslation();
++  const dispatch = useAppDispatch();
++  const c = activity.content;
++
++  switch (c.category) {
++    case AuditLogType.file_create:
++      return <>{t("application:fileManager.logFileCreate")}</>;
++    case AuditLogType.file_rename:
++      return (
++        <>
++          {t("application:fileManager.logFileRename", {
++            originalName: c.original_name ?? "",
++            newName: c.new_name ?? "",
++          })}
++        </>
++      );
++    case AuditLogType.entity_uploaded:
++      return (
++        <>
++          {t("application:fileManager.logFileEntityUpload")}
++          {activity.version_id && (
++            <>
++              {" "}
++              <Link
++                href="#"
++                underline="hover"
++                onClick={(e) => {
++                  e.preventDefault();
++                  e.stopPropagation();
++                  if (file) {
++                    dispatch(
++                      setVersionControlDialog({
++                        open: true,
++                        file,
++                        highlight: activity.version_id,
++                      }),
++                    );
++                  } else {
++                    onVersionClick?.(parseInt(activity.version_id ?? "0", 10));
++                  }
++                }}
++              >
++                {t("application:fileManager.lookForThisVersion")}
++              </Link>
++            </>
++          )}
++        </>
++      );
++    case AuditLogType.entity_downloaded:
++      return <>{t("application:fileManager.logEntityDownloaded")}</>;
++    case AuditLogType.thumb_generated:
++      return <>{t("application:fileManager.logFileThumbGenerated")}</>;
++    case AuditLogType.update_metadata:
++      return <>{t("dashboard:settings.event.update_metadata")}</>;
++    case AuditLogType.set_file_permission:
++      return <>{t("application:fileManager.logFileSetPermission")}</>;
++    case AuditLogType.file_imported:
++      return <>{t("application:fileManager.logFileImported")}</>;
++    case AuditLogType.live_photo_uploaded:
++      return <>{t("application:fileManager.logFileLivePhotoUploaded")}</>;
++    case AuditLogType.mount:
++      return <>{t("application:fileManager.logFileMount", { name: c.storage_policy ?? "" })}</>;
++    case AuditLogType.relocate:
++      return <>{t("application:fileManager.logRelocate", { newPolicy: c.storage_policy ?? "" })}</>;
++    case AuditLogType.move_to:
++      return (
++        <Trans
++          ns="application"
++          i18nKey="fileManager.logFileMoveTo"
++          components={[
++            <FileBadge
++              key="from"
++              variant="outlined"
++              simplifiedFile={{ path: c.from ?? "cloudreve://my", type: FileType.folder }}
++            />,
++            <FileBadge
++              key="to"
++              variant="outlined"
++              simplifiedFile={{ path: c.to ?? "cloudreve://my", type: FileType.folder }}
++            />,
++          ]}
++        />
++      );
++    case AuditLogType.copy_to:
++      return (
++        <Trans
++          ns="application"
++          i18nKey="fileManager.logFileCopyTo"
++          components={[
++            <FileBadge
++              key="from"
++              variant="outlined"
++              simplifiedFile={{ path: c.from ?? "cloudreve://my", type: FileType.folder }}
++            />,
++            <FileBadge
++              key="to"
++              variant="outlined"
++              simplifiedFile={{ path: c.to ?? "cloudreve://my", type: FileType.folder }}
++            />,
++          ]}
++        />
++      );
++    case AuditLogType.move_to_trash:
++      return (
++        <Trans
++          ns="application"
++          i18nKey="fileManager.logFileMoveToTrash"
++          components={[
++            <FileBadge
++              key="from"
++              variant="outlined"
++              simplifiedFile={{ path: c.from ?? "cloudreve://my", type: FileType.folder }}
++            />,
++          ]}
++        />
++      );
++    case AuditLogType.share:
++      return <>{t("application:fileManager.logFileShare")}</>;
++    case AuditLogType.edit_share:
++      return <>{t("application:fileManager.logFileEditShare", { defaultValue: "Edited share link" })}</>;
++    case AuditLogType.delete_share:
++      return <>{t("application:fileManager.logFileDeleteShare", { defaultValue: "Deleted share link" })}</>;
++    case AuditLogType.delete_version:
++      return <>{t("dashboard:settings.event.delete_version")}</>;
++    case AuditLogType.set_current_version:
++      return <>{t("dashboard:settings.event.set_current_version")}</>;
++    case AuditLogType.get_direct_link:
++      return <>{t("dashboard:settings.event.get_direct_link")}</>;
++    default:
++      return <>{t("application:fileManager.logFileCreate", { defaultValue: "Activity" })}</>;
++  }
++};
++
++export { ActivityMessage };
++
++const ActivityPanel = ({ target }: ActivityPanelProps) => {
++  const { t } = useTranslation();
++  const dispatch = useAppDispatch();
++  const [filter, setFilter] = useState<string>(FileActivityFilter.all);
++  const [items, setItems] = useState<FileActivity[]>([]);
++  const [nextToken, setNextToken] = useState<string>("");
++  const [loading, setLoading] = useState<boolean>(false);
++
++  const loadPage = useCallback(
++    (token: string, append: boolean) => {
++      setLoading(true);
++      dispatch(
++        getFileActivities({
++          uri: target.path,
++          page_size: 20,
++          filter,
++          next_page_token: token || undefined,
++        }),
++      )
++        .then((res) => {
++          setItems((prev) => (append ? [...prev, ...(res.activities ?? [])] : res.activities ?? []));
++          setNextToken(res.pagination?.next_token ?? "");
++        })
++        .catch(() => {
++          if (!append) setItems([]);
++          setNextToken("");
++        })
++        .finally(() => setLoading(false));
++    },
++    [dispatch, target.path, filter],
++  );
++
++  useEffect(() => {
++    setItems([]);
++    setNextToken("");
++    loadPage("", false);
++  }, [loadPage]);
++
++  return (
++    <Box>
++      <Box sx={{ mb: 1.5 }}>
++        <DenseSelect
++          size="small"
++          value={filter}
++          onChange={(e) => setFilter(String(e.target.value))}
++          sx={{ minWidth: 100 }}
++        >
++          <SquareMenuItem value={FileActivityFilter.all}>
++            <ListItemText primary={t("dashboard:user.all")} slotProps={{ primary: { variant: "body2" } }} />
++          </SquareMenuItem>
++          <SquareMenuItem value={FileActivityFilter.updates}>
++            <ListItemText
++              primary={t("application:fileManager.activityFilterUpdates", { defaultValue: "Updates" })}
++              slotProps={{ primary: { variant: "body2" } }}
++            />
++          </SquareMenuItem>
++          <SquareMenuItem value={FileActivityFilter.reads}>
++            <ListItemText
++              primary={t("application:fileManager.activityFilterReads", { defaultValue: "Reads" })}
++              slotProps={{ primary: { variant: "body2" } }}
++            />
++          </SquareMenuItem>
++          <SquareMenuItem value={FileActivityFilter.my}>
++            <ListItemText
++              primary={t("application:fileManager.activityFilterMy", { defaultValue: "My" })}
++              slotProps={{ primary: { variant: "body2" } }}
++            />
++          </SquareMenuItem>
++        </DenseSelect>
++      </Box>
++
++      <List dense disablePadding>
++        {items.map((activity) => (
++          <ListItem key={activity.id} alignItems="flex-start" disableGutters sx={{ py: 0.75 }}>
++            <ListItemAvatar sx={{ minWidth: 40, mt: 0.25 }}>
++              <UserAvatar user={activity.user ?? AnonymousUser} sx={{ width: 28, height: 28 }} overwriteTextSize />
++            </ListItemAvatar>
++            <ListItemText
++              sx={{ m: 0 }}
++              primary={
++                <Box sx={{ display: "flex", alignItems: "baseline", gap: 0.75, flexWrap: "wrap" }}>
++                  <Typography variant="body2" fontWeight={600} noWrap sx={{ maxWidth: 150 }}>
++                    {activity.user?.nickname ?? t("application:fileManager.systemActor", { defaultValue: "System" })}
++                  </Typography>
++                  <Typography variant="caption" color="text.secondary">
++                    <TimeBadge datetime={activity.created_at} variant="inherit" />
++                  </Typography>
++                </Box>
++              }
++              secondary={
++                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 0.25 }}>
++                  <ActivityMessage activity={activity} file={target} />
++                </Typography>
++              }
++            />
++          </ListItem>
++        ))}
++
++        {loading &&
++          Array.from({ length: 3 }).map((_, idx) => (
++            <ListItem key={`sk-${idx}`} disableGutters sx={{ py: 0.75 }}>
++              <ListItemAvatar sx={{ minWidth: 40 }}>
++                <Skeleton variant="circular" width={28} height={28} />
++              </ListItemAvatar>
++              <ListItemText primary={<Skeleton width="70%" />} secondary={<Skeleton width="90%" />} />
++            </ListItem>
++          ))}
++      </List>
++
++      {!loading && items.length === 0 && (
++        <Typography variant="body2" color="text.secondary" align="center" sx={{ py: 4 }}>
++          {t("application:fileManager.noActivities", { defaultValue: "No activities yet" })}
++        </Typography>
++      )}
++
++      {!loading && nextToken && (
++        <Box sx={{ display: "flex", justifyContent: "center", pt: 1 }}>
++          <Button size="small" onClick={() => loadPage(nextToken, true)}>
++            {t("application:fileManager.loadMoreActivities", { defaultValue: "Load more" })}
++          </Button>
++        </Box>
++      )}
++    </Box>
++  );
++};
++
++export default ActivityPanel;
+diff --git a/src/component/FileManager/Sidebar/SidebarContent.tsx b/src/component/FileManager/Sidebar/SidebarContent.tsx
+index ce0729b..70b311f 100644
+--- a/src/component/FileManager/Sidebar/SidebarContent.tsx
++++ b/src/component/FileManager/Sidebar/SidebarContent.tsx
+@@ -1,7 +1,9 @@
+-import { Box } from "@mui/material";
++import { Box, Tab, Tabs } from "@mui/material";
++import { useState } from "react";
+ import { useTranslation } from "react-i18next";
+ import { FileResponse } from "../../../api/explorer.ts";
+ import useActionDisplayOpt from "../ContextMenu/useActionDisplayOpt.ts";
++import ActivityPanel from "./Activity.tsx";
+ import Details from "./Details.tsx";
+ import Header from "./Header.tsx";
+ 
+@@ -35,6 +37,7 @@ function TabPanel(props: TabPanelProps) {
+ 
+ const SidebarContent = ({ target, inPhotoViewer, setTarget }: SidebarContentProps) => {
+   const { t } = useTranslation();
++  const [tab, setTab] = useState(0);
+   const targetDisplayOptions = useActionDisplayOpt(target ? [target] : []);
+   return (
+     <Box sx={{ display: "flex", flexDirection: "column", height: "100%" }}>
+@@ -48,9 +51,20 @@ const SidebarContent = ({ target, inPhotoViewer, setTarget }: SidebarContentProp
+               borderBottom: 1,
+               borderColor: "divider",
+             }}
+-          ></Box>
++          >
++            <Tabs value={tab} onChange={(_, v) => setTab(v)} variant="fullWidth" sx={{ minHeight: 40 }}>
++              <Tab
++                label={t("application:fileManager.details", { defaultValue: "Details" })}
++                sx={{ minHeight: 40, py: 0.5 }}
++              />
++              <Tab
++                label={t("application:fileManager.activity", { defaultValue: "Activity" })}
++                sx={{ minHeight: 40, py: 0.5 }}
++              />
++            </Tabs>
++          </Box>
+           <Box sx={{ overflow: "auto" }}>
+-            <TabPanel value={0} index={0}>
++            <TabPanel value={tab} index={0}>
+               <Details
+                 inPhotoViewer={inPhotoViewer}
+                 target={target}
+@@ -58,6 +72,9 @@ const SidebarContent = ({ target, inPhotoViewer, setTarget }: SidebarContentProp
+                 targetDisplayOptions={targetDisplayOptions}
+               />
+             </TabPanel>
++            <TabPanel value={tab} index={1}>
++              <ActivityPanel target={target} />
++            </TabPanel>
+           </Box>
+         </>
+       )}
+-- 
+2.52.0.windows.1
+
