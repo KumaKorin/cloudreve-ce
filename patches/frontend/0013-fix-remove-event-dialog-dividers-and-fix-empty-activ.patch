@@ -1,0 +1,71 @@
+From 3e1cadb827405e911ae52413ac4ca698396242bc Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 07:37:14 +0800
+Subject: [PATCH] fix: remove event dialog dividers and fix empty activity
+ filter select
+
+---
+ src/component/Admin/Event/EventList.tsx        |  8 ++++----
+ src/component/FileManager/Sidebar/Activity.tsx | 15 ++++++++++++++-
+ 2 files changed, 18 insertions(+), 5 deletions(-)
+
+diff --git a/src/component/Admin/Event/EventList.tsx b/src/component/Admin/Event/EventList.tsx
+index 4106994..2de165b 100644
+--- a/src/component/Admin/Event/EventList.tsx
++++ b/src/component/Admin/Event/EventList.tsx
+@@ -594,9 +594,9 @@ const EventList = () => {
+           showCancel={false}
+         >
+           {detailEvent && (
+-            <DialogContent dividers>
++            <DialogContent>
+               <Grid container spacing={isMobile ? 2 : 3} alignItems="stretch">
+-                <SettingForm title="ID" noContainer lgWidth={2}>
++                <SettingForm title="ID" noContainer lgWidth={1}>
+                   <Typography variant="body2" color="text.secondary">
+                     {detailEvent.id}
+                   </Typography>
+@@ -617,8 +617,8 @@ const EventList = () => {
+                     {detailEvent.ip || "-"}
+                   </Typography>
+                 </SettingForm>
+-                <SettingForm title={t("event.datetime")} noContainer lgWidth={2}>
+-                  <Typography variant="body2" color="text.secondary">
++                <SettingForm title={t("event.datetime")} noContainer lgWidth={3}>
++                  <Typography variant="body2" color="text.secondary" noWrap>
+                     <TimeBadge datetime={detailEvent.created_at ?? ""} variant="inherit" timeAgoThreshold={0} />
+                   </Typography>
+                 </SettingForm>
+diff --git a/src/component/FileManager/Sidebar/Activity.tsx b/src/component/FileManager/Sidebar/Activity.tsx
+index 0a2f0be..fc47c6a 100644
+--- a/src/component/FileManager/Sidebar/Activity.tsx
++++ b/src/component/FileManager/Sidebar/Activity.tsx
+@@ -199,11 +199,24 @@ const ActivityPanel = ({ target }: ActivityPanelProps) => {
+ 
+   return (
+     <Box>
+-      <Box sx={{ mb: 1.5 }}>
++      <Box sx={{ mt: 0.5, mb: 1.5 }}>
+         <DenseSelect
+           size="small"
++          displayEmpty
+           value={filter}
+           onChange={(e) => setFilter(String(e.target.value))}
++          renderValue={(selected) => {
++            switch (selected) {
++              case FileActivityFilter.updates:
++                return t("application:fileManager.activityFilterUpdates", { defaultValue: "Updates" });
++              case FileActivityFilter.reads:
++                return t("application:fileManager.activityFilterReads", { defaultValue: "Reads" });
++              case FileActivityFilter.my:
++                return t("application:fileManager.activityFilterMy", { defaultValue: "My" });
++              default:
++                return t("dashboard:user.all");
++            }
++          }}
+           sx={{ minWidth: 100 }}
+         >
+           <SquareMenuItem value={FileActivityFilter.all}>
+-- 
+2.52.0.windows.1
+

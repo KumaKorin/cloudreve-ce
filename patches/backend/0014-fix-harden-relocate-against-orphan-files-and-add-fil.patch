@@ -1,0 +1,502 @@
+From 5e2f6c11a087f604ad3e9cc95f787851821749da Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 07:37:24 +0800
+Subject: [PATCH] fix: harden relocate against orphan files and add file
+ activity audit hooks
+
+---
+ inventory/types/types.go              |  16 ++--
+ pkg/filemanager/workflows/relocate.go | 105 +++++++++++++++++++--
+ routers/controllers/file.go           | 129 ++++++++++++++++++++++----
+ 3 files changed, 218 insertions(+), 32 deletions(-)
+
+diff --git a/inventory/types/types.go b/inventory/types/types.go
+index ac3ad4c..39da37d 100644
+--- a/inventory/types/types.go
++++ b/inventory/types/types.go
+@@ -485,12 +485,12 @@ const (
+ 	AuditLogWebDAVAccountCreate
+ 	AuditLogWebDAVAccountUpdate
+ 	AuditLogWebDAVAccountDelete
+-	AuditLogPaymentCreated
+-	AuditLogPointsChange
+-	AuditLogPaymentPaid
+-	AuditLogPaymentFulfilled
+-	AuditLogPaymentFulfillFailed
+-	AuditLogStorageAdded
++	_ // reserved (payment created)
++	_ // reserved (points change)
++	_ // reserved (payment paid)
++	_ // reserved (payment fulfilled)
++	_ // reserved (payment fulfill failed)
++	_ // reserved (storage added)
+ 	AuditLogGroupChanged
+ 	AuditLogUserExceedQuotaNotified
+ 	AuditLogUserChanged
+@@ -499,13 +499,13 @@ const (
+ 	AuditLogUnlinkAccount
+ 	AuditLogChangeNick
+ 	AuditLogChangeAvatar
+-	AuditLogMembershipUnsubscribe
++	_ // reserved (membership unsubscribe)
+ 	AuditLogChangePassword
+ 	AuditLogEnable2FA
+ 	AuditLogDisable2FA
+ 	AuditLogAddPasskey
+ 	AuditLogRemovePasskey
+-	AuditLogRedeemGiftCode
++	_ // reserved (redeem gift code)
+ 	AuditLogFileImported
+ 	AuditLogUpdateView
+ 	AuditLogDeleteDirectLink
+diff --git a/pkg/filemanager/workflows/relocate.go b/pkg/filemanager/workflows/relocate.go
+index d0e4455..edef374 100644
+--- a/pkg/filemanager/workflows/relocate.go
++++ b/pkg/filemanager/workflows/relocate.go
+@@ -8,9 +8,11 @@ import (
+ 
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
++	"github.com/cloudreve/Cloudreve/v4/ent/entity"
+ 	"github.com/cloudreve/Cloudreve/v4/ent/task"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
++	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
+@@ -136,6 +138,7 @@ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.S
+ 	defer fm.Recycle()
+ 
+ 	entitySet := make(map[int]bool)
++	folderSet := make(map[int]bool)
+ 	var entities []int
+ 	var folders []int
+ 
+@@ -161,10 +164,16 @@ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.S
+ 				}
+ 			}
+ 		} else if file.Type() == types.FileTypeFolder {
+-			folders = append(folders, file.ID())
++			if !folderSet[file.ID()] {
++				folderSet[file.ID()] = true
++				folders = append(folders, file.ID())
++			}
+ 			err = fm.Walk(ctx, uri, intsets.MaxInt, func(f fs.File, level int) error {
+ 				if f.Type() == types.FileTypeFolder {
+-					folders = append(folders, f.ID())
++					if !folderSet[f.ID()] {
++						folderSet[f.ID()] = true
++						folders = append(folders, f.ID())
++					}
+ 				} else if f.Type() == types.FileTypeFile {
+ 					for _, e := range f.Entities() {
+ 						if e.PolicyID() != m.state.DstPolicyID && !entitySet[e.ID()] {
+@@ -247,6 +256,33 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 			continue
+ 		}
+ 
++		// Skip in-progress upload entities
++		if entModel.UploadSessionID != nil {
++			m.l.Warning("Skipping in-progress upload entity [%d] (upload_session_id=%s)", entityID, entModel.UploadSessionID)
++			m.state.CurrentIndex++
++			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
++			continue
++		}
++
++		// Skip entities whose linked files were deleted between indexing and transfer
++		fileIDs, qErr := dep.DBClient().Entity.Query().
++			Where(entity.IDEQ(entityID)).
++			QueryFile().
++			IDs(ctx)
++		if qErr != nil {
++			m.l.Warning("Failed to query linked files for entity [%d]: %s, skipping", entityID, qErr)
++			m.state.Failed++
++			m.state.CurrentIndex++
++			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
++			continue
++		}
++		if len(fileIDs) == 0 {
++			m.l.Warning("Skipping entity [%d] with no linked files (deleted during relocate)", entityID)
++			m.state.CurrentIndex++
++			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
++			continue
++		}
++
+ 		oldSourcePath := entModel.Source
+ 		oldPolicyID := entModel.StoragePolicyEntities
+ 
+@@ -261,8 +297,13 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 
+ 		uriStr := m.state.EntityUris[entityID]
+ 		fileUri, err := fs.NewUriFromString(uriStr)
+-		if err != nil {
+-			fileUri, _ = fs.NewUriFromString("my://")
++		if err != nil || fileUri.Name() == "" {
++			_ = source.Close()
++			m.l.Warning("Invalid or empty file uri %q for entity [%d]: %v, skipping", uriStr, entityID, err)
++			m.state.Failed++
++			m.state.CurrentIndex++
++			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
++			continue
+ 		}
+ 
+ 		uploadReq := &fs.UploadRequest{
+@@ -295,7 +336,10 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 		if err != nil {
+ 			m.l.Error("Failed to update entity [%d] in database: %s", entityID, err)
+ 			m.state.Failed++
+-			_, _ = dstDriver.Delete(ctx, newSavePath)
++			if _, delErr := dstDriver.Delete(ctx, newSavePath); delErr != nil {
++				m.l.Error("ORPHAN_RISK: failed to rollback destination object (policy=%d, path=%q) for entity [%d]: %s",
++					m.state.DstPolicyID, newSavePath, entityID, delErr)
++			}
+ 			m.state.CurrentIndex++
+ 			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+ 			continue
+@@ -303,13 +347,37 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 
+ 		// Delete old physical object
+ 		oldPolicy, err := dep.StoragePolicyClient().GetPolicyByID(ctx, oldPolicyID)
+-		if err == nil {
++		if err != nil {
++			m.l.Warning("ORPHAN_RISK: failed to get old policy [%d] to delete old object (path=%q) for entity [%d]: %s",
++				oldPolicyID, oldSourcePath, entityID, err)
++		} else {
+ 			oldDriver, err := fm.GetStorageDriver(ctx, oldPolicy)
+-			if err == nil {
+-				_, _ = oldDriver.Delete(ctx, oldSourcePath)
++			if err != nil {
++				m.l.Warning("ORPHAN_RISK: failed to get old driver (policy=%d) to delete old object (path=%q) for entity [%d]: %s",
++					oldPolicyID, oldSourcePath, entityID, err)
++			} else if _, err := oldDriver.Delete(ctx, oldSourcePath); err != nil {
++				m.l.Warning("ORPHAN_RISK: failed to delete old object (policy=%d, path=%q) for entity [%d]: %s",
++					oldPolicyID, oldSourcePath, entityID, err)
+ 			}
+ 		}
+ 
++		// Record relocate audit log for the entity and its linked file(s)
++		encodedPolicyID := hashid.EncodePolicyID(dep.HashIDEncoder(), m.state.DstPolicyID)
++		baseOpts := []audit.Option{
++			audit.WithEntityID(entityID),
++			audit.WithContent(&types.AuditLogContent{
++				Category:        int(types.AuditLogRelocate),
++				StoragePolicy:   dstPolicy.Name,
++				StoragePolicyID: encodedPolicyID,
++			}),
++		}
++		if user != nil {
++			baseOpts = append(baseOpts, audit.WithUserID(user.ID))
++		}
++		for _, fid := range fileIDs {
++			dep.AuditRecorder().RecordEvent(ctx, types.AuditLogRelocate, append(baseOpts, audit.WithFileID(fid))...)
++		}
++
+ 		m.state.CurrentIndex++
+ 		atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+ 	}
+@@ -320,13 +388,34 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ }
+ 
+ func (m *RelocateTask) finish(ctx context.Context, dep dependency.Dep) (task.Status, error) {
++	user := inventory.UserFromContext(ctx)
++	dstPolicy, _ := dep.StoragePolicyClient().GetPolicyByID(ctx, m.state.DstPolicyID)
++	dstPolicyName := ""
++	if dstPolicy != nil {
++		dstPolicyName = dstPolicy.Name
++	}
++	encodedPolicyID := hashid.EncodePolicyID(dep.HashIDEncoder(), m.state.DstPolicyID)
++
+ 	for _, folderID := range m.state.Folders {
+ 		_, err := dep.DBClient().File.UpdateOneID(folderID).
+ 			SetStoragePolicyFiles(m.state.DstPolicyID).
+ 			Save(ctx)
+ 		if err != nil {
+ 			m.l.Warning("Failed to update folder [%d] storage policy: %s", folderID, err)
++			continue
++		}
++		opts := []audit.Option{
++			audit.WithFileID(folderID),
++			audit.WithContent(&types.AuditLogContent{
++				Category:        int(types.AuditLogRelocate),
++				StoragePolicy:   dstPolicyName,
++				StoragePolicyID: encodedPolicyID,
++			}),
++		}
++		if user != nil {
++			opts = append(opts, audit.WithUserID(user.ID))
+ 		}
++		dep.AuditRecorder().RecordEvent(ctx, types.AuditLogRelocate, opts...)
+ 	}
+ 
+ 	return task.StatusCompleted, nil
+diff --git a/routers/controllers/file.go b/routers/controllers/file.go
+index 1793b1e..c9a46f9 100644
+--- a/routers/controllers/file.go
++++ b/routers/controllers/file.go
+@@ -1,11 +1,13 @@
+ package controllers
+ 
+ import (
+-	"strconv"
+-
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
++	"github.com/cloudreve/Cloudreve/v4/inventory"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
+@@ -13,6 +15,52 @@ import (
+ 	"github.com/gin-gonic/gin"
+ )
+ 
++func resolveFileID(c *gin.Context, uriStr string) int {
++	uri, err := fs.NewUriFromString(uriStr)
++	if err != nil {
++		return 0
++	}
++	user := inventory.UserFromContext(c)
++	if user == nil {
++		return 0
++	}
++	fm := manager.NewFileManager(dependency.FromContext(c), user)
++	defer fm.Recycle()
++	f, err := fm.Get(c, uri, dbfs.WithNotRoot())
++	if err != nil || f == nil {
++		return 0
++	}
++	return f.ID()
++}
++
++func recordFileEvent(c *gin.Context, ev types.AuditLogType, uriStr string, content *types.AuditLogContent) {
++	if content == nil {
++		content = &types.AuditLogContent{}
++	}
++	if content.Category == 0 {
++		content.Category = int(ev)
++	}
++	opts := []audit.Option{audit.WithContent(content)}
++	if fid := resolveFileID(c, uriStr); fid > 0 {
++		opts = append(opts, audit.WithFileID(fid))
++	}
++	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, opts...)
++}
++
++func recordFileIDEvent(c *gin.Context, ev types.AuditLogType, fileID int, content *types.AuditLogContent) {
++	if content == nil {
++		content = &types.AuditLogContent{}
++	}
++	if content.Category == 0 {
++		content.Category = int(ev)
++	}
++	opts := []audit.Option{audit.WithContent(content)}
++	if fileID > 0 {
++		opts = append(opts, audit.WithFileID(fileID))
++	}
++	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, opts...)
++}
++
+ func DownloadArchive(c *gin.Context) {
+ 	service := ParametersFromContext[*explorer.ArchiveService](c, explorer.ArchiveParamCtx{})
+ 	err := service.DownloadArchived(c)
+@@ -153,6 +201,9 @@ func GetSource(c *gin.Context) {
+ 		return
+ 	}
+ 
++	for _, uriStr := range service.Uris {
++		recordFileEvent(c, types.AuditLogGetDirectLink, uriStr, &types.AuditLogContent{From: uriStr})
++	}
+ 	c.JSON(200, serializer.Response{Data: res})
+ }
+ 
+@@ -179,6 +230,9 @@ func Thumb(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if res != nil {
++		recordFileEvent(c, types.AuditLogThumbGenerated, service.Uri, &types.AuditLogContent{From: service.Uri})
++	}
+ 	c.JSON(200, serializer.Response{Data: res})
+ }
+ 
+@@ -193,6 +247,9 @@ func FileURL(c *gin.Context) {
+ 	}
+ 
+ 	if resp != nil {
++		for _, uriStr := range service.Uris {
++			recordFileEvent(c, types.AuditLogEntityDownloaded, uriStr, &types.AuditLogContent{From: uriStr})
++		}
+ 		c.JSON(200, serializer.Response{
+ 			Data: resp,
+ 		})
+@@ -238,6 +295,14 @@ func PutContent(c *gin.Context) {
+ 		return
+ 	}
+ 
++	if res != nil {
++		dep := dependency.FromContext(c)
++		fid := 0
++		if id, dErr := dep.HashIDEncoder().Decode(res.ID, hashid.FileID); dErr == nil {
++			fid = id
++		}
++		recordFileIDEvent(c, types.AuditLogEntityUploaded, fid, &types.AuditLogContent{From: res.Path})
++	}
+ 	c.JSON(200, serializer.Response{Data: res})
+ }
+ 
+@@ -338,6 +403,10 @@ func RenameFile(c *gin.Context) {
+ // MoveFile Moves or Copy files.
+ func MoveFile(c *gin.Context) {
+ 	service := ParametersFromContext[*explorer.MoveFileService](c, explorer.MoveFileParameterCtx{})
++	fileIDs := make([]int, len(service.Uris))
++	for i, uriStr := range service.Uris {
++		fileIDs[i] = resolveFileID(c, uriStr)
++	}
+ 	if err := service.Move(c); err != nil {
+ 		c.JSON(200, serializer.Err(c, err))
+ 		c.Abort()
+@@ -348,22 +417,28 @@ func MoveFile(c *gin.Context) {
+ 	if service.Copy {
+ 		ev = types.AuditLogCopyTo
+ 	}
+-	content := &types.AuditLogContent{
+-		To: service.Dst,
+-	}
+ 	if len(service.Uris) > 0 {
+-		content.From = service.Uris[0]
+-		if len(service.Uris) > 1 {
+-			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
++		for i, uriStr := range service.Uris {
++			content := &types.AuditLogContent{
++				Category: int(ev),
++				From:     uriStr,
++				To:       service.Dst,
++			}
++			recordFileIDEvent(c, ev, fileIDs[i], content)
+ 		}
++	} else {
++		recordFileIDEvent(c, ev, 0, &types.AuditLogContent{Category: int(ev), To: service.Dst})
+ 	}
+-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+ // Delete 删除文件或目录
+ func Delete(c *gin.Context) {
+ 	service := ParametersFromContext[*explorer.DeleteFileService](c, explorer.DeleteFileParameterCtx{})
++	fileIDs := make([]int, len(service.Uris))
++	for i, uriStr := range service.Uris {
++		fileIDs[i] = resolveFileID(c, uriStr)
++	}
+ 	err := service.Delete(c)
+ 	if err != nil {
+ 		c.JSON(200, serializer.Err(c, err))
+@@ -375,14 +450,17 @@ func Delete(c *gin.Context) {
+ 	if service.SkipSoftDelete {
+ 		ev = types.AuditLogDeleteFile
+ 	}
+-	content := &types.AuditLogContent{}
+ 	if len(service.Uris) > 0 {
+-		content.From = service.Uris[0]
+-		if len(service.Uris) > 1 {
+-			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
++		for i, uriStr := range service.Uris {
++			content := &types.AuditLogContent{
++				Category: int(ev),
++				From:     uriStr,
++			}
++			recordFileIDEvent(c, ev, fileIDs[i], content)
+ 		}
++	} else {
++		recordFileIDEvent(c, ev, 0, &types.AuditLogContent{Category: int(ev)})
+ 	}
+-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+@@ -458,6 +536,9 @@ func PatchMetadata(c *gin.Context) {
+ 		return
+ 	}
+ 
++	for _, uriStr := range service.Uris {
++		recordFileEvent(c, types.AuditLogUpdateMetadata, uriStr, &types.AuditLogContent{From: uriStr})
++	}
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+@@ -486,12 +567,17 @@ func SetCurrentVersion(c *gin.Context) {
+ 		return
+ 	}
+ 
++	recordFileEvent(c, types.AuditLogSetCurrentVersion, service.Uri, &types.AuditLogContent{
++		From: service.Uri,
++		Exts: map[string]string{"version": service.Version},
++	})
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+ // DeleteVersion deletes a version
+ func DeleteVersion(c *gin.Context) {
+ 	service := ParametersFromContext[*explorer.DeleteVersionService](c, explorer.DeleteVersionParamCtx{})
++	fid := resolveFileID(c, service.Uri)
+ 	err := service.Delete(c)
+ 	if err != nil {
+ 		c.JSON(200, serializer.Err(c, err))
+@@ -499,9 +585,9 @@ func DeleteVersion(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteVersion, audit.WithContent(&types.AuditLogContent{
++	recordFileIDEvent(c, types.AuditLogDeleteVersion, fid, &types.AuditLogContent{
+ 		From: service.Uri,
+-	}))
++	})
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+@@ -524,6 +610,7 @@ func PatchView(c *gin.Context) {
+ 		return
+ 	}
+ 
++	recordFileEvent(c, types.AuditLogUpdateView, service.Uri, &types.AuditLogContent{From: service.Uri})
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+@@ -575,6 +662,10 @@ func MountStoragePolicy(c *gin.Context) {
+ 		return
+ 	}
+ 
++	recordFileEvent(c, types.AuditLogMount, service.Uri, &types.AuditLogContent{
++		From:            service.Uri,
++		StoragePolicyID: service.PolicyID,
++	})
+ 	c.JSON(200, serializer.Response{Data: res})
+ }
+ 
+@@ -587,6 +678,9 @@ func SetFilePermission(c *gin.Context) {
+ 		return
+ 	}
+ 
++	for _, uriStr := range service.Uris {
++		recordFileEvent(c, types.AuditLogSetFilePermission, uriStr, &types.AuditLogContent{From: uriStr})
++	}
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+@@ -599,6 +693,9 @@ func ClearFilePermission(c *gin.Context) {
+ 		return
+ 	}
+ 
++	for _, uriStr := range service.Uris {
++		recordFileEvent(c, types.AuditLogSetFilePermission, uriStr, &types.AuditLogContent{From: uriStr})
++	}
+ 	c.JSON(200, serializer.Response{})
+ }
+ 
+-- 
+2.52.0.windows.1
+
