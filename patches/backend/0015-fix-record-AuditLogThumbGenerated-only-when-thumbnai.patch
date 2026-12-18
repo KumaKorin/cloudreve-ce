@@ -1,0 +1,59 @@
+From 4b17555c4c1fbfca17743216a89c5efeba97f526 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 07:51:59 +0800
+Subject: [PATCH] fix: record AuditLogThumbGenerated only when thumbnail entity
+ is generated
+
+---
+ pkg/filemanager/manager/thumbnail.go | 13 +++++++++++++
+ routers/controllers/file.go          |  3 ---
+ 2 files changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/pkg/filemanager/manager/thumbnail.go b/pkg/filemanager/manager/thumbnail.go
+index 1b97938..2a4f68e 100644
+--- a/pkg/filemanager/manager/thumbnail.go
++++ b/pkg/filemanager/manager/thumbnail.go
+@@ -12,6 +12,7 @@ import (
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
+ 	"github.com/cloudreve/Cloudreve/v4/ent/task"
+ 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
++	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/driver/local"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
+@@ -211,6 +212,18 @@ func (m *manager) generateThumb(ctx context.Context, uri *fs.URI, ext string, es
+ 			return nil, fmt.Errorf("failed to find thumb entity")
+ 		}
+ 
++		opts := []audit.Option{
++			audit.WithFileID(file.ID()),
++			audit.WithEntityID(thumbEntity.ID()),
++			audit.WithContent(&types.AuditLogContent{
++				Category: int(types.AuditLogThumbGenerated),
++				From:     uri.String(),
++			}),
++		}
++		if m.user != nil {
++			opts = append(opts, audit.WithUserID(m.user.ID))
++		}
++		m.dep.AuditRecorder().RecordEvent(ctx, types.AuditLogThumbGenerated, opts...)
+ 	}
+ 
+ 	if m.settings.ThumbGCAfterGen(ctx) {
+diff --git a/routers/controllers/file.go b/routers/controllers/file.go
+index c9a46f9..100aaef 100644
+--- a/routers/controllers/file.go
++++ b/routers/controllers/file.go
+@@ -230,9 +230,6 @@ func Thumb(c *gin.Context) {
+ 		return
+ 	}
+ 
+-	if res != nil {
+-		recordFileEvent(c, types.AuditLogThumbGenerated, service.Uri, &types.AuditLogContent{From: service.Uri})
+-	}
+ 	c.JSON(200, serializer.Response{Data: res})
+ }
+ 
+-- 
+2.52.0.windows.1
+
