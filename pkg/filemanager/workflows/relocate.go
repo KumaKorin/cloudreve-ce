@@ -8,9 +8,11 @@ import (
 
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/ent"
+	"github.com/cloudreve/Cloudreve/v4/ent/entity"
 	"github.com/cloudreve/Cloudreve/v4/ent/task"
 	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
+	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
@@ -136,6 +138,7 @@ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.S
 	defer fm.Recycle()
 
 	entitySet := make(map[int]bool)
+	folderSet := make(map[int]bool)
 	var entities []int
 	var folders []int
 
@@ -161,10 +164,16 @@ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.S
 				}
 			}
 		} else if file.Type() == types.FileTypeFolder {
-			folders = append(folders, file.ID())
+			if !folderSet[file.ID()] {
+				folderSet[file.ID()] = true
+				folders = append(folders, file.ID())
+			}
 			err = fm.Walk(ctx, uri, intsets.MaxInt, func(f fs.File, level int) error {
 				if f.Type() == types.FileTypeFolder {
-					folders = append(folders, f.ID())
+					if !folderSet[f.ID()] {
+						folderSet[f.ID()] = true
+						folders = append(folders, f.ID())
+					}
 				} else if f.Type() == types.FileTypeFile {
 					for _, e := range f.Entities() {
 						if e.PolicyID() != m.state.DstPolicyID && !entitySet[e.ID()] {
@@ -247,6 +256,33 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
 			continue
 		}
 
+		// Skip in-progress upload entities
+		if entModel.UploadSessionID != nil {
+			m.l.Warning("Skipping in-progress upload entity [%d] (upload_session_id=%s)", entityID, entModel.UploadSessionID)
+			m.state.CurrentIndex++
+			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+			continue
+		}
+
+		// Skip entities whose linked files were deleted between indexing and transfer
+		fileIDs, qErr := dep.DBClient().Entity.Query().
+			Where(entity.IDEQ(entityID)).
+			QueryFile().
+			IDs(ctx)
+		if qErr != nil {
+			m.l.Warning("Failed to query linked files for entity [%d]: %s, skipping", entityID, qErr)
+			m.state.Failed++
+			m.state.CurrentIndex++
+			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+			continue
+		}
+		if len(fileIDs) == 0 {
+			m.l.Warning("Skipping entity [%d] with no linked files (deleted during relocate)", entityID)
+			m.state.CurrentIndex++
+			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+			continue
+		}
+
 		oldSourcePath := entModel.Source
 		oldPolicyID := entModel.StoragePolicyEntities
 
@@ -261,8 +297,13 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
 
 		uriStr := m.state.EntityUris[entityID]
 		fileUri, err := fs.NewUriFromString(uriStr)
-		if err != nil {
-			fileUri, _ = fs.NewUriFromString("my://")
+		if err != nil || fileUri.Name() == "" {
+			_ = source.Close()
+			m.l.Warning("Invalid or empty file uri %q for entity [%d]: %v, skipping", uriStr, entityID, err)
+			m.state.Failed++
+			m.state.CurrentIndex++
+			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
+			continue
 		}
 
 		uploadReq := &fs.UploadRequest{
@@ -295,7 +336,10 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
 		if err != nil {
 			m.l.Error("Failed to update entity [%d] in database: %s", entityID, err)
 			m.state.Failed++
-			_, _ = dstDriver.Delete(ctx, newSavePath)
+			if _, delErr := dstDriver.Delete(ctx, newSavePath); delErr != nil {
+				m.l.Error("ORPHAN_RISK: failed to rollback destination object (policy=%d, path=%q) for entity [%d]: %s",
+					m.state.DstPolicyID, newSavePath, entityID, delErr)
+			}
 			m.state.CurrentIndex++
 			atomic.AddInt64(&m.progress[ProgressTypeRelocateTransferCount].Current, 1)
 			continue
@@ -303,11 +347,35 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
 
 		// Delete old physical object
 		oldPolicy, err := dep.StoragePolicyClient().GetPolicyByID(ctx, oldPolicyID)
-		if err == nil {
+		if err != nil {
+			m.l.Warning("ORPHAN_RISK: failed to get old policy [%d] to delete old object (path=%q) for entity [%d]: %s",
+				oldPolicyID, oldSourcePath, entityID, err)
+		} else {
 			oldDriver, err := fm.GetStorageDriver(ctx, oldPolicy)
-			if err == nil {
-				_, _ = oldDriver.Delete(ctx, oldSourcePath)
+			if err != nil {
+				m.l.Warning("ORPHAN_RISK: failed to get old driver (policy=%d) to delete old object (path=%q) for entity [%d]: %s",
+					oldPolicyID, oldSourcePath, entityID, err)
+			} else if _, err := oldDriver.Delete(ctx, oldSourcePath); err != nil {
+				m.l.Warning("ORPHAN_RISK: failed to delete old object (policy=%d, path=%q) for entity [%d]: %s",
+					oldPolicyID, oldSourcePath, entityID, err)
 			}
+		}
+
+		// Record relocate audit log for the entity and its linked file(s)
+		encodedPolicyID := hashid.EncodePolicyID(dep.HashIDEncoder(), m.state.DstPolicyID)
+		baseOpts := []audit.Option{
+			audit.WithEntityID(entityID),
+			audit.WithContent(&types.AuditLogContent{
+				Category:        int(types.AuditLogRelocate),
+				StoragePolicy:   dstPolicy.Name,
+				StoragePolicyID: encodedPolicyID,
+			}),
+		}
+		if user != nil {
+			baseOpts = append(baseOpts, audit.WithUserID(user.ID))
+		}
+		for _, fid := range fileIDs {
+			dep.AuditRecorder().RecordEvent(ctx, types.AuditLogRelocate, append(baseOpts, audit.WithFileID(fid))...)
 		}
 
 		m.state.CurrentIndex++
@@ -320,13 +388,34 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
 }
 
 func (m *RelocateTask) finish(ctx context.Context, dep dependency.Dep) (task.Status, error) {
+	user := inventory.UserFromContext(ctx)
+	dstPolicy, _ := dep.StoragePolicyClient().GetPolicyByID(ctx, m.state.DstPolicyID)
+	dstPolicyName := ""
+	if dstPolicy != nil {
+		dstPolicyName = dstPolicy.Name
+	}
+	encodedPolicyID := hashid.EncodePolicyID(dep.HashIDEncoder(), m.state.DstPolicyID)
+
 	for _, folderID := range m.state.Folders {
 		_, err := dep.DBClient().File.UpdateOneID(folderID).
 			SetStoragePolicyFiles(m.state.DstPolicyID).
 			Save(ctx)
 		if err != nil {
 			m.l.Warning("Failed to update folder [%d] storage policy: %s", folderID, err)
+			continue
 		}
+		opts := []audit.Option{
+			audit.WithFileID(folderID),
+			audit.WithContent(&types.AuditLogContent{
+				Category:        int(types.AuditLogRelocate),
+				StoragePolicy:   dstPolicyName,
+				StoragePolicyID: encodedPolicyID,
+			}),
+		}
+		if user != nil {
+			opts = append(opts, audit.WithUserID(user.ID))
+		}
+		dep.AuditRecorder().RecordEvent(ctx, types.AuditLogRelocate, opts...)
 	}
 
 	return task.StatusCompleted, nil

@@ -1,17 +1,65 @@
 package controllers
 
 import (
-	"strconv"
-
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+	"github.com/cloudreve/Cloudreve/v4/inventory"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
+	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/service/explorer"
 	"github.com/gin-gonic/gin"
 )
+
+func resolveFileID(c *gin.Context, uriStr string) int {
+	uri, err := fs.NewUriFromString(uriStr)
+	if err != nil {
+		return 0
+	}
+	user := inventory.UserFromContext(c)
+	if user == nil {
+		return 0
+	}
+	fm := manager.NewFileManager(dependency.FromContext(c), user)
+	defer fm.Recycle()
+	f, err := fm.Get(c, uri, dbfs.WithNotRoot())
+	if err != nil || f == nil {
+		return 0
+	}
+	return f.ID()
+}
+
+func recordFileEvent(c *gin.Context, ev types.AuditLogType, uriStr string, content *types.AuditLogContent) {
+	if content == nil {
+		content = &types.AuditLogContent{}
+	}
+	if content.Category == 0 {
+		content.Category = int(ev)
+	}
+	opts := []audit.Option{audit.WithContent(content)}
+	if fid := resolveFileID(c, uriStr); fid > 0 {
+		opts = append(opts, audit.WithFileID(fid))
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, opts...)
+}
+
+func recordFileIDEvent(c *gin.Context, ev types.AuditLogType, fileID int, content *types.AuditLogContent) {
+	if content == nil {
+		content = &types.AuditLogContent{}
+	}
+	if content.Category == 0 {
+		content.Category = int(ev)
+	}
+	opts := []audit.Option{audit.WithContent(content)}
+	if fileID > 0 {
+		opts = append(opts, audit.WithFileID(fileID))
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, opts...)
+}
 
 func DownloadArchive(c *gin.Context) {
 	service := ParametersFromContext[*explorer.ArchiveService](c, explorer.ArchiveParamCtx{})
@@ -153,6 +201,9 @@ func GetSource(c *gin.Context) {
 		return
 	}
 
+	for _, uriStr := range service.Uris {
+		recordFileEvent(c, types.AuditLogGetDirectLink, uriStr, &types.AuditLogContent{From: uriStr})
+	}
 	c.JSON(200, serializer.Response{Data: res})
 }
 
@@ -179,6 +230,9 @@ func Thumb(c *gin.Context) {
 		return
 	}
 
+	if res != nil {
+		recordFileEvent(c, types.AuditLogThumbGenerated, service.Uri, &types.AuditLogContent{From: service.Uri})
+	}
 	c.JSON(200, serializer.Response{Data: res})
 }
 
@@ -193,6 +247,9 @@ func FileURL(c *gin.Context) {
 	}
 
 	if resp != nil {
+		for _, uriStr := range service.Uris {
+			recordFileEvent(c, types.AuditLogEntityDownloaded, uriStr, &types.AuditLogContent{From: uriStr})
+		}
 		c.JSON(200, serializer.Response{
 			Data: resp,
 		})
@@ -238,6 +295,14 @@ func PutContent(c *gin.Context) {
 		return
 	}
 
+	if res != nil {
+		dep := dependency.FromContext(c)
+		fid := 0
+		if id, dErr := dep.HashIDEncoder().Decode(res.ID, hashid.FileID); dErr == nil {
+			fid = id
+		}
+		recordFileIDEvent(c, types.AuditLogEntityUploaded, fid, &types.AuditLogContent{From: res.Path})
+	}
 	c.JSON(200, serializer.Response{Data: res})
 }
 
@@ -338,6 +403,10 @@ func RenameFile(c *gin.Context) {
 // MoveFile Moves or Copy files.
 func MoveFile(c *gin.Context) {
 	service := ParametersFromContext[*explorer.MoveFileService](c, explorer.MoveFileParameterCtx{})
+	fileIDs := make([]int, len(service.Uris))
+	for i, uriStr := range service.Uris {
+		fileIDs[i] = resolveFileID(c, uriStr)
+	}
 	if err := service.Move(c); err != nil {
 		c.JSON(200, serializer.Err(c, err))
 		c.Abort()
@@ -348,22 +417,28 @@ func MoveFile(c *gin.Context) {
 	if service.Copy {
 		ev = types.AuditLogCopyTo
 	}
-	content := &types.AuditLogContent{
-		To: service.Dst,
-	}
 	if len(service.Uris) > 0 {
-		content.From = service.Uris[0]
-		if len(service.Uris) > 1 {
-			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
+		for i, uriStr := range service.Uris {
+			content := &types.AuditLogContent{
+				Category: int(ev),
+				From:     uriStr,
+				To:       service.Dst,
+			}
+			recordFileIDEvent(c, ev, fileIDs[i], content)
 		}
+	} else {
+		recordFileIDEvent(c, ev, 0, &types.AuditLogContent{Category: int(ev), To: service.Dst})
 	}
-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
 	c.JSON(200, serializer.Response{})
 }
 
 // Delete 删除文件或目录
 func Delete(c *gin.Context) {
 	service := ParametersFromContext[*explorer.DeleteFileService](c, explorer.DeleteFileParameterCtx{})
+	fileIDs := make([]int, len(service.Uris))
+	for i, uriStr := range service.Uris {
+		fileIDs[i] = resolveFileID(c, uriStr)
+	}
 	err := service.Delete(c)
 	if err != nil {
 		c.JSON(200, serializer.Err(c, err))
@@ -375,14 +450,17 @@ func Delete(c *gin.Context) {
 	if service.SkipSoftDelete {
 		ev = types.AuditLogDeleteFile
 	}
-	content := &types.AuditLogContent{}
 	if len(service.Uris) > 0 {
-		content.From = service.Uris[0]
-		if len(service.Uris) > 1 {
-			content.Exts = map[string]string{"count": strconv.Itoa(len(service.Uris))}
+		for i, uriStr := range service.Uris {
+			content := &types.AuditLogContent{
+				Category: int(ev),
+				From:     uriStr,
+			}
+			recordFileIDEvent(c, ev, fileIDs[i], content)
 		}
+	} else {
+		recordFileIDEvent(c, ev, 0, &types.AuditLogContent{Category: int(ev)})
 	}
-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, ev, audit.WithContent(content))
 	c.JSON(200, serializer.Response{})
 }
 
@@ -458,6 +536,9 @@ func PatchMetadata(c *gin.Context) {
 		return
 	}
 
+	for _, uriStr := range service.Uris {
+		recordFileEvent(c, types.AuditLogUpdateMetadata, uriStr, &types.AuditLogContent{From: uriStr})
+	}
 	c.JSON(200, serializer.Response{})
 }
 
@@ -486,12 +567,17 @@ func SetCurrentVersion(c *gin.Context) {
 		return
 	}
 
+	recordFileEvent(c, types.AuditLogSetCurrentVersion, service.Uri, &types.AuditLogContent{
+		From: service.Uri,
+		Exts: map[string]string{"version": service.Version},
+	})
 	c.JSON(200, serializer.Response{})
 }
 
 // DeleteVersion deletes a version
 func DeleteVersion(c *gin.Context) {
 	service := ParametersFromContext[*explorer.DeleteVersionService](c, explorer.DeleteVersionParamCtx{})
+	fid := resolveFileID(c, service.Uri)
 	err := service.Delete(c)
 	if err != nil {
 		c.JSON(200, serializer.Err(c, err))
@@ -499,9 +585,9 @@ func DeleteVersion(c *gin.Context) {
 		return
 	}
 
-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogDeleteVersion, audit.WithContent(&types.AuditLogContent{
+	recordFileIDEvent(c, types.AuditLogDeleteVersion, fid, &types.AuditLogContent{
 		From: service.Uri,
-	}))
+	})
 	c.JSON(200, serializer.Response{})
 }
 
@@ -524,6 +610,7 @@ func PatchView(c *gin.Context) {
 		return
 	}
 
+	recordFileEvent(c, types.AuditLogUpdateView, service.Uri, &types.AuditLogContent{From: service.Uri})
 	c.JSON(200, serializer.Response{})
 }
 
@@ -575,6 +662,10 @@ func MountStoragePolicy(c *gin.Context) {
 		return
 	}
 
+	recordFileEvent(c, types.AuditLogMount, service.Uri, &types.AuditLogContent{
+		From:            service.Uri,
+		StoragePolicyID: service.PolicyID,
+	})
 	c.JSON(200, serializer.Response{Data: res})
 }
 
@@ -587,6 +678,9 @@ func SetFilePermission(c *gin.Context) {
 		return
 	}
 
+	for _, uriStr := range service.Uris {
+		recordFileEvent(c, types.AuditLogSetFilePermission, uriStr, &types.AuditLogContent{From: uriStr})
+	}
 	c.JSON(200, serializer.Response{})
 }
 
@@ -599,6 +693,9 @@ func ClearFilePermission(c *gin.Context) {
 		return
 	}
 
+	for _, uriStr := range service.Uris {
+		recordFileEvent(c, types.AuditLogSetFilePermission, uriStr, &types.AuditLogContent{From: uriStr})
+	}
 	c.JSON(200, serializer.Response{})
 }
 

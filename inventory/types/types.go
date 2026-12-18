@@ -485,12 +485,12 @@ const (
 	AuditLogWebDAVAccountCreate
 	AuditLogWebDAVAccountUpdate
 	AuditLogWebDAVAccountDelete
-	AuditLogPaymentCreated
-	AuditLogPointsChange
-	AuditLogPaymentPaid
-	AuditLogPaymentFulfilled
-	AuditLogPaymentFulfillFailed
-	AuditLogStorageAdded
+	_ // reserved (payment created)
+	_ // reserved (points change)
+	_ // reserved (payment paid)
+	_ // reserved (payment fulfilled)
+	_ // reserved (payment fulfill failed)
+	_ // reserved (storage added)
 	AuditLogGroupChanged
 	AuditLogUserExceedQuotaNotified
 	AuditLogUserChanged
@@ -499,13 +499,13 @@ const (
 	AuditLogUnlinkAccount
 	AuditLogChangeNick
 	AuditLogChangeAvatar
-	AuditLogMembershipUnsubscribe
+	_ // reserved (membership unsubscribe)
 	AuditLogChangePassword
 	AuditLogEnable2FA
 	AuditLogDisable2FA
 	AuditLogAddPasskey
 	AuditLogRemovePasskey
-	AuditLogRedeemGiftCode
+	_ // reserved (redeem gift code)
 	AuditLogFileImported
 	AuditLogUpdateView
 	AuditLogDeleteDirectLink
