@@ -1,0 +1,2748 @@
+From d9cdb288d97f499dabec6b9c53775819d7a92048 Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 04:40:01 +0800
+Subject: [PATCH] feat: add events, abuse reports, multi-session switcher,
+ policy change alert, and fix policy card group check
+
+---
+ public/locales/en-US/dashboard.json           |   1 +
+ public/locales/zh-CN/dashboard.json           |   1 +
+ src/api/api.ts                                |  69 +-
+ src/api/dashboard.ts                          |  45 ++
+ src/api/site.ts                               |  10 +
+ .../Admin/AbuseReport/AbuseReportList.tsx     | 472 +++++++++++
+ src/component/Admin/AdminBundle.tsx           |   4 +
+ src/component/Admin/Event/EventList.tsx       | 731 ++++++++++++++++++
+ .../Admin/Event/EventTypeSelector.tsx         |  58 ++
+ .../Admin/Settings/Captcha/Captcha.tsx        |  18 +
+ src/component/Admin/Settings/Event/Events.tsx | 120 +--
+ src/component/Admin/Settings/Settings.tsx     |   3 +-
+ .../Admin/StoragePolicy/StoragePolicyCard.tsx |   2 +-
+ src/component/FileManager/Dialogs/Dialogs.tsx |   3 +
+ .../FileManager/Dialogs/ReportAbuseDialog.tsx | 139 ++++
+ .../FileManager/TopBar/MoreActionMenu.tsx     |  15 +
+ src/component/Frame/NavBar/PageNavigation.tsx |   2 -
+ src/component/Frame/NavBar/UserAction.tsx     |  27 +-
+ .../Pages/Login/Phases/PhaseSelectSession.tsx | 194 +++++
+ src/component/Pages/Login/Signin/SignIn.tsx   |  43 +-
+ src/component/Pages/Profile/Profile.tsx       |  22 +-
+ .../Pages/Setting/PreferenceSetting.tsx       |  17 +
+ src/hooks/useNavigation.tsx                   |   4 +
+ src/redux/globalStateSlice.ts                 |  20 +
+ src/redux/thunks/dialog.ts                    |  31 +
+ src/redux/thunks/filemanager.ts               |  26 +
+ src/redux/thunks/session.ts                   |   2 +
+ src/router/index.tsx                          |  14 +
+ src/session/index.ts                          |   9 +
+ 29 files changed, 2049 insertions(+), 53 deletions(-)
+ create mode 100644 src/component/Admin/AbuseReport/AbuseReportList.tsx
+ create mode 100644 src/component/Admin/Event/EventList.tsx
+ create mode 100644 src/component/Admin/Event/EventTypeSelector.tsx
+ create mode 100644 src/component/FileManager/Dialogs/ReportAbuseDialog.tsx
+ create mode 100644 src/component/Pages/Login/Phases/PhaseSelectSession.tsx
+
+diff --git a/public/locales/en-US/dashboard.json b/public/locales/en-US/dashboard.json
+index 919d622..fac71b8 100644
+--- a/public/locales/en-US/dashboard.json
++++ b/public/locales/en-US/dashboard.json
+@@ -674,6 +674,7 @@
+     "defaultTheme": "Default",
+     "auditLog": "Events",
+     "auditLogDes": "Configure which events should be recorded. Some events might be used by the system to provide additional features, e.g. file activity and sign in activity.",
++    "auditRecordIP": "Record client IP address",
+     "systemEvents": "System events",
+     "systemEventsDes": "Events related to system operations and status.",
+     "userEvents": "User events",
+diff --git a/public/locales/zh-CN/dashboard.json b/public/locales/zh-CN/dashboard.json
+index 6e301a6..74d1bc8 100644
+--- a/public/locales/zh-CN/dashboard.json
++++ b/public/locales/zh-CN/dashboard.json
+@@ -674,6 +674,7 @@
+     "defaultTheme": "默认",
+     "auditLog": "事件",
+     "auditLogDes": "配置哪些事件应该被记录。某些事件可能会被系统用于提供额外功能，例如文件活动和登录活动。",
++    "auditRecordIP": "记录客户端 IP 地址",
+     "systemEvents": "系统事件",
+     "systemEventsDes": "与系统操作和状态相关的事件。",
+     "userEvents": "用户事件",
+diff --git a/src/api/api.ts b/src/api/api.ts
+index 64e1b04..e6694ce 100644
+--- a/src/api/api.ts
++++ b/src/api/api.ts
+@@ -2,11 +2,17 @@ import { AxiosProgressEvent, CancelToken } from "axios";
+ import { EncryptedBlob } from "../component/Uploader/core/uploader/encrypt/blob.ts";
+ import i18n from "../i18n.ts";
+ import {
++  AdminListAbuseReportResponse,
+   AdminListGroupResponse,
+   AdminListService,
+   ListShareResponse as AdminListShareResponse,
+   StoragePolicy as AdminStoragePolicy,
++  ArchiveAuditLogResponse,
++  ArchiveAuditLogService,
++  AuditLog,
++  AuditLogArchiveStatusResponse,
+   BatchIDService,
++  CleanupAuditLogService,
+   CleanupTaskService,
+   CreateStoragePolicyCorsService,
+   Entity,
+@@ -18,6 +24,7 @@ import {
+   GetSettingService,
+   GroupEnt,
+   HomepageSummary,
++  ListAuditLogResponse,
+   ListDuplicateEntitiesResponse,
+   ListDuplicateEntitiesService,
+   ListEntityResponse,
+@@ -83,7 +90,7 @@ import {
+ import { AppError, Code, CrHeaders, defaultOpts, isRequestAbortedError, send, ThunkResponse } from "./request.ts";
+ import { CreateDavAccountService, DavAccount, ListDavAccountsResponse, ListDavAccountsService } from "./setting.ts";
+ import { ListShareResponse, ListShareService } from "./share.ts";
+-import { CaptchaResponse, SiteConfig } from "./site.ts";
++import { CaptchaResponse, CreateAbuseReportService, SiteConfig } from "./site.ts";
+ import {
+   AppRegistration,
+   Capacity,
+@@ -2353,3 +2360,63 @@ export function getAdminDuplicateEntities(
+     );
+   };
+ }
++
++export function getAuditLogList(args: AdminListService): ThunkResponse<ListAuditLogResponse> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
++
++export function getAuditLogDetail(id: number): ThunkResponse<AuditLog> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/${id}`, { method: "GET" }, { ...defaultOpts }));
++  };
++}
++
++export function batchDeleteAuditLogs(args: BatchIDService): ThunkResponse<void> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/batch/delete`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
++
++export function sendCleanupAuditLog(args: CleanupAuditLogService): ThunkResponse<void> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/cleanup`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
++
++export function createAuditLogArchive(args: ArchiveAuditLogService): ThunkResponse<ArchiveAuditLogResponse> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/archive`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
++
++export function getAuditLogArchiveStatus(id: string): ThunkResponse<AuditLogArchiveStatusResponse> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/archive/${id}/status`, { method: "GET" }, { ...defaultOpts }));
++  };
++}
++
++export function deleteAuditLogArchive(id: string): ThunkResponse<void> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/event/archive/${id}`, { method: "DELETE" }, { ...defaultOpts }));
++  };
++}
++
++export function sendCreateAbuseReport(req: CreateAbuseReportService): ThunkResponse<void> {
++  return async (dispatch) => {
++    return await dispatch(send(`/site/abuse`, { method: "POST", data: req }, { ...defaultOpts }));
++  };
++}
++
++export function getAbuseReportList(args: AdminListService): ThunkResponse<AdminListAbuseReportResponse> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/abuse`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
++
++export function batchDeleteAbuseReports(args: BatchIDService): ThunkResponse<void> {
++  return async (dispatch) => {
++    return await dispatch(send(`/admin/abuse/batch/delete`, { method: "POST", data: args }, { ...defaultOpts }));
++  };
++}
+diff --git a/src/api/dashboard.ts b/src/api/dashboard.ts
+index ef85d2d..35a858f 100644
+--- a/src/api/dashboard.ts
++++ b/src/api/dashboard.ts
+@@ -675,3 +675,48 @@ export interface ListOAuthClientResponse {
+ export interface UpsertOAuthClientService {
+   client: OAuthClient;
+ }
++
++export interface CleanupAuditLogService {
++  not_after: string;
++  categories?: number[];
++}
++
++export interface ArchiveAuditLogService {
++  not_before: string;
++  not_after: string;
++  categories?: number[];
++}
++
++export interface ArchiveAuditLogResponse {
++  id: string;
++  url: string;
++  expires: string;
++}
++
++export type AuditLogArchiveStatus = "pending" | "running" | "completed" | "failed";
++
++export interface AuditLogArchiveStatusResponse {
++  status: AuditLogArchiveStatus;
++}
++
++export interface AbuseReport extends CommonMixin {
++  file_uri?: string;
++  category?: number;
++  description?: string;
++  share_id?: number;
++  reported_user_id?: number;
++  reporter_id?: number;
++  edges: {
++    reported_user?: User;
++    reporter?: User;
++    share?: Share;
++  };
++  user_hash_id?: string;
++  reporter_hash_id?: string;
++  share_hash_id?: string;
++}
++
++export interface AdminListAbuseReportResponse {
++  reports: AbuseReport[];
++  pagination: PaginationResults;
++}
+diff --git a/src/api/site.ts b/src/api/site.ts
+index a1477fa..b5c32e2 100644
+--- a/src/api/site.ts
++++ b/src/api/site.ts
+@@ -1,3 +1,4 @@
++import { CaptchaParams } from "../component/Common/Captcha/Captcha.tsx";
+ import { CustomProps, ViewerGroup } from "./explorer.ts";
+ import { User } from "./user.ts";
+ 
+@@ -16,6 +17,7 @@ export interface SiteConfig {
+   login_captcha?: boolean;
+   reg_captcha?: boolean;
+   forget_captcha?: boolean;
++  abuse_report_captcha?: boolean;
+   themes?: string;
+   default_theme?: string;
+   authn?: boolean;
+@@ -72,3 +74,11 @@ export interface CustomHTML {
+   headless_bottom?: string;
+   sidebar_bottom?: string;
+ }
++
++export interface CreateAbuseReportService extends CaptchaParams {
++  file_uri?: string;
++  category: number;
++  description: string;
++  share_id?: string;
++  user_id?: string;
++}
+diff --git a/src/component/Admin/AbuseReport/AbuseReportList.tsx b/src/component/Admin/AbuseReport/AbuseReportList.tsx
+new file mode 100644
+index 0000000..a90ac4e
+--- /dev/null
++++ b/src/component/Admin/AbuseReport/AbuseReportList.tsx
+@@ -0,0 +1,472 @@
++import { Delete } from "@mui/icons-material";
++import {
++  Badge,
++  Box,
++  Button,
++  Checkbox,
++  Container,
++  Divider,
++  IconButton,
++  Link,
++  ListItemText,
++  Popover,
++  Skeleton,
++  Stack,
++  Table,
++  TableBody,
++  TableCell,
++  TableContainer,
++  TableHead,
++  TableRow,
++  TableSortLabel,
++  Tooltip,
++  Typography,
++} from "@mui/material";
++import { bindPopover, bindTrigger, usePopupState } from "material-ui-popup-state/hooks";
++import { useQueryState } from "nuqs";
++import { useCallback, useEffect, useMemo, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { batchDeleteAbuseReports, batchDeleteShares, getAbuseReportList } from "../../../api/api";
++import { AbuseReport, AdminListService } from "../../../api/dashboard";
++import { useAppDispatch } from "../../../redux/hooks";
++import { confirmOperation } from "../../../redux/thunks/dialog";
++import {
++  DenseFilledTextField,
++  DenseSelect,
++  NoWrapTableCell,
++  SecondaryButton,
++  SquareChip,
++  StyledTableContainerPaper,
++} from "../../Common/StyledComponents";
++import TimeBadge from "../../Common/TimeBadge";
++import UserAvatar from "../../Common/User/UserAvatar";
++import { SquareMenuItem } from "../../FileManager/ContextMenu/ContextMenu";
++import ArrowSync from "../../Icons/ArrowSync";
++import Filter from "../../Icons/Filter";
++import PageContainer from "../../Pages/PageContainer";
++import PageHeader from "../../Pages/PageHeader";
++import SettingForm from "../../Pages/Setting/SettingForm";
++import TablePagination from "../Common/TablePagination";
++import ShareDialog from "../Share/ShareDialog/ShareDialog";
++import { OrderByQuery, OrderDirectionQuery, PageQuery, PageSizeQuery } from "../StoragePolicy/StoragePolicySetting";
++import UserDialog from "../User/UserDialog/UserDialog";
++
++const AbuseReportList = () => {
++  const { t } = useTranslation("dashboard");
++  const dispatch = useAppDispatch();
++
++  const [loading, setLoading] = useState(true);
++  const [reports, setReports] = useState<AbuseReport[]>([]);
++  const [count, setCount] = useState(0);
++  const [selected, setSelected] = useState<readonly number[]>([]);
++  const [deleteLoading, setDeleteLoading] = useState(false);
++
++  const [page, setPage] = useQueryState(PageQuery, { defaultValue: "1" });
++  const [pageSize, setPageSize] = useQueryState(PageSizeQuery, { defaultValue: "10" });
++  const [orderBy, setOrderBy] = useQueryState(OrderByQuery, { defaultValue: "created_at" });
++  const [orderDirection, setOrderDirection] = useQueryState(OrderDirectionQuery, { defaultValue: "desc" });
++  const [reporter, setReporter] = useQueryState("reporter", { defaultValue: "" });
++  const [reportedUser, setReportedUser] = useQueryState("user", { defaultValue: "" });
++  const [share, setShare] = useQueryState("share", { defaultValue: "" });
++  const [reason, setReason] = useQueryState("reason", { defaultValue: "" });
++
++  const filterPopupState = usePopupState({ variant: "popover", popupId: "abuseFilterPopover" });
++  const [localReporter, setLocalReporter] = useState(reporter);
++  const [localUser, setLocalUser] = useState(reportedUser);
++  const [localShare, setLocalShare] = useState(share);
++  const [localReason, setLocalReason] = useState(reason);
++
++  const [userDialogID, setUserDialogID] = useState<number | undefined>();
++  const [shareDialogID, setShareDialogID] = useState<number | undefined>();
++
++  const pageInt = Math.max(1, parseInt(page) || 1);
++  const pageSizeInt = parseInt(pageSize) || 10;
++
++  const reasonOptions = useMemo(() => {
++    const raw = t("application:vas.reportReasonOptions", { returnObjects: true });
++    return Array.isArray(raw) ? (raw as string[]) : [];
++  }, [t]);
++
++  const activeFilterCount = useMemo(
++    () => [reporter, reportedUser, share, reason].filter(Boolean).length,
++    [reporter, reportedUser, share, reason],
++  );
++
++  const fetchReports = useCallback(() => {
++    setLoading(true);
++    setSelected([]);
++    const conditions: Record<string, string> = {};
++    if (reporter) conditions.reporter_id = reporter;
++    if (reportedUser) conditions.reported_user_id = reportedUser;
++    if (share) conditions.share_id = share;
++    if (reason !== "") conditions.category = reason;
++
++    const req: AdminListService = {
++      page: pageInt,
++      page_size: pageSizeInt,
++      order_by: orderBy,
++      order_direction: orderDirection,
++      conditions,
++    };
++
++    dispatch(getAbuseReportList(req))
++      .then((res) => {
++        setReports(res.reports ?? []);
++        setCount(res.pagination?.total_items ?? 0);
++      })
++      .finally(() => setLoading(false));
++  }, [dispatch, pageInt, pageSizeInt, orderBy, orderDirection, reporter, reportedUser, share, reason]);
++
++  useEffect(() => {
++    fetchReports();
++  }, [fetchReports]);
++
++  const handleSort = (col: string) => {
++    const isAsc = orderBy === col && orderDirection === "asc";
++    setOrderBy(col);
++    setOrderDirection(isAsc ? "desc" : "asc");
++  };
++
++  const handleDeleteReports = async (ids: number[]) => {
++    if (ids.length === 0) return;
++    const msg =
++      ids.length === 1 ? t("abuseReport.confirmDelete") : t("abuseReport.confirmBatchDelete", { num: ids.length });
++    try {
++      await dispatch(confirmOperation(msg));
++    } catch {
++      return;
++    }
++    setDeleteLoading(true);
++    try {
++      await dispatch(batchDeleteAbuseReports({ ids }));
++      fetchReports();
++    } finally {
++      setDeleteLoading(false);
++    }
++  };
++
++  const handleDeleteShare = async (shareId: number) => {
++    try {
++      await dispatch(confirmOperation(t("share.confirmDelete")));
++    } catch {
++      return;
++    }
++    setDeleteLoading(true);
++    try {
++      await dispatch(batchDeleteShares({ ids: [shareId] }));
++      fetchReports();
++    } finally {
++      setDeleteLoading(false);
++    }
++  };
++
++  const openFilterPopover = () => {
++    setLocalReporter(reporter);
++    setLocalUser(reportedUser);
++    setLocalShare(share);
++    setLocalReason(reason);
++  };
++
++  return (
++    <PageContainer>
++      <Container maxWidth="xl">
++        <PageHeader title={t("nav.abuseReport")} />
++        <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", rowGap: 1 }} alignItems="center">
++          <Badge badgeContent={activeFilterCount} color="primary">
++            <SecondaryButton
++              startIcon={<Filter />}
++              {...bindTrigger(filterPopupState)}
++              onClick={(e) => {
++                openFilterPopover();
++                bindTrigger(filterPopupState).onClick(e);
++              }}
++            >
++              {t("user.filter")}
++            </SecondaryButton>
++          </Badge>
++          <SecondaryButton startIcon={<ArrowSync />} onClick={fetchReports} disabled={loading}>
++            {t("policy.refresh")}
++          </SecondaryButton>
++          {selected.length > 0 && (
++            <Button
++              variant="contained"
++              color="error"
++              size="small"
++              startIcon={<Delete />}
++              disabled={deleteLoading}
++              onClick={() => handleDeleteReports([...selected])}
++            >
++              {t("abuseReport.deleteXAbuseReports", { num: selected.length })}
++            </Button>
++          )}
++        </Stack>
++
++        <Popover
++          {...bindPopover(filterPopupState)}
++          anchorOrigin={{ vertical: "bottom", horizontal: "left" }}
++          slotProps={{ paper: { sx: { p: 2, width: 300, maxWidth: "100%" } } }}
++        >
++          <Stack spacing={2}>
++            <SettingForm title={t("abuseReport.reporterID")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localReporter}
++                onChange={(e) => setLocalReporter(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("abuseReport.reportedUserID")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localUser}
++                onChange={(e) => setLocalUser(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("abuseReport.shareID")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localShare}
++                onChange={(e) => setLocalShare(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("abuseReport.reason")} noContainer lgWidth={12}>
++              <DenseSelect
++                fullWidth
++                displayEmpty
++                value={localReason === "" ? -1 : parseInt(localReason, 10)}
++                onChange={(e) => setLocalReason(e.target.value === -1 ? "" : String(e.target.value))}
++              >
++                {reasonOptions.map((label, idx) => (
++                  <SquareMenuItem key={idx} value={idx}>
++                    <ListItemText primary={label} slotProps={{ primary: { variant: "body2" } }} />
++                  </SquareMenuItem>
++                ))}
++                <SquareMenuItem value={-1}>
++                  <ListItemText primary={<em>{t("user.all")}</em>} slotProps={{ primary: { variant: "body2" } }} />
++                </SquareMenuItem>
++              </DenseSelect>
++            </SettingForm>
++            <Box display="flex" justifyContent="space-between">
++              <Button
++                variant="outlined"
++                size="small"
++                onClick={() => {
++                  setReporter("");
++                  setReportedUser("");
++                  setShare("");
++                  setReason("");
++                  setPage("1");
++                  filterPopupState.close();
++                }}
++              >
++                {t("user.reset")}
++              </Button>
++              <Button
++                variant="contained"
++                size="small"
++                onClick={() => {
++                  setReporter(localReporter);
++                  setReportedUser(localUser);
++                  setShare(localShare);
++                  setReason(localReason);
++                  setPage("1");
++                  filterPopupState.close();
++                }}
++              >
++                {t("user.apply")}
++              </Button>
++            </Box>
++          </Stack>
++        </Popover>
++
++        <TableContainer component={StyledTableContainerPaper}>
++          <Table size="small" stickyHeader>
++            <TableHead>
++              <TableRow>
++                <TableCell padding="checkbox">
++                  <Checkbox
++                    size="small"
++                    indeterminate={selected.length > 0 && selected.length < reports.length}
++                    checked={reports.length > 0 && selected.length === reports.length}
++                    onChange={(e) => setSelected(e.target.checked ? reports.map((r) => r.id) : [])}
++                  />
++                </TableCell>
++                <NoWrapTableCell>{t("vas.reportedContent")}</NoWrapTableCell>
++                <NoWrapTableCell>{t("abuseReport.reporter")}</NoWrapTableCell>
++                <NoWrapTableCell>
++                  <TableSortLabel
++                    active={orderBy === "category"}
++                    direction={orderBy === "category" ? (orderDirection as "asc" | "desc") : "desc"}
++                    onClick={() => handleSort("category")}
++                  >
++                    {t("vas.reason")}
++                  </TableSortLabel>
++                </NoWrapTableCell>
++                <NoWrapTableCell>{t("vas.description")}</NoWrapTableCell>
++                <NoWrapTableCell>
++                  <TableSortLabel
++                    active={orderBy === "created_at"}
++                    direction={orderBy === "created_at" ? (orderDirection as "asc" | "desc") : "desc"}
++                    onClick={() => handleSort("created_at")}
++                  >
++                    {t("vas.reportTime")}
++                  </TableSortLabel>
++                </NoWrapTableCell>
++                <NoWrapTableCell align="right">{t("policy.actions")}</NoWrapTableCell>
++              </TableRow>
++            </TableHead>
++            <TableBody>
++              {loading
++                ? Array.from({ length: 5 }).map((_, idx) => (
++                    <TableRow key={idx}>
++                      <TableCell colSpan={7}>
++                        <Skeleton height={28} />
++                      </TableCell>
++                    </TableRow>
++                  ))
++                : reports.map((r) => (
++                    <TableRow key={r.id} hover>
++                      <TableCell padding="checkbox">
++                        <Checkbox
++                          size="small"
++                          checked={selected.includes(r.id)}
++                          onChange={() =>
++                            setSelected((prev) =>
++                              prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id],
++                            )
++                          }
++                        />
++                      </TableCell>
++                      <TableCell>
++                        <Stack spacing={0.5}>
++                          {r.share_id ? (
++                            r.edges?.share ? (
++                              <Link component="button" onClick={() => setShareDialogID(r.share_id!)} textAlign="left">
++                                #{r.share_id}
++                              </Link>
++                            ) : (
++                              <Typography variant="body2" color="text.secondary">
++                                {t("abuseReport.deletedShare")} (#{r.share_id})
++                              </Typography>
++                            )
++                          ) : null}
++                          {r.reported_user_id ? (
++                            r.edges?.reported_user ? (
++                              <Link
++                                component="button"
++                                underline="hover"
++                                sx={{ display: "flex", alignItems: "center", gap: 0.5 }}
++                                onClick={() => setUserDialogID(r.reported_user_id!)}
++                              >
++                                <UserAvatar
++                                  user={{
++                                    id: r.user_hash_id ?? "",
++                                    nickname: r.edges.reported_user.nick ?? "",
++                                    created_at: r.edges.reported_user.created_at ?? "",
++                                  }}
++                                  sx={{ width: 20, height: 20 }}
++                                />
++                                <span>{r.edges.reported_user.nick}</span>
++                              </Link>
++                            ) : (
++                              <Typography variant="body2" color="text.secondary">
++                                {t("abuseReport.deletedUser")} (#{r.reported_user_id})
++                              </Typography>
++                            )
++                          ) : null}
++                          {r.file_uri && (
++                            <Typography variant="caption" color="text.secondary" sx={{ wordBreak: "break-all" }}>
++                              {r.file_uri}
++                            </Typography>
++                          )}
++                        </Stack>
++                      </TableCell>
++                      <NoWrapTableCell>
++                        {r.edges?.reporter ? (
++                          <Link
++                            component="button"
++                            underline="hover"
++                            sx={{ display: "flex", alignItems: "center", gap: 0.5 }}
++                            onClick={() => setUserDialogID(r.reporter_id!)}
++                          >
++                            <UserAvatar
++                              user={{
++                                id: r.reporter_hash_id ?? "",
++                                nickname: r.edges.reporter.nick ?? "",
++                                created_at: r.edges.reporter.created_at ?? "",
++                              }}
++                              sx={{ width: 20, height: 20 }}
++                            />
++                            <span>{r.edges.reporter.nick}</span>
++                          </Link>
++                        ) : (
++                          <Typography variant="body2" color="text.secondary">
++                            {r.reporter_id ? t("abuseReport.deletedUser") : "-"}
++                          </Typography>
++                        )}
++                      </NoWrapTableCell>
++                      <NoWrapTableCell>
++                        <SquareChip size="small" label={reasonOptions[r.category ?? 0] ?? String(r.category ?? 0)} />
++                      </NoWrapTableCell>
++                      <TableCell sx={{ maxWidth: 300 }}>
++                        <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-word" }}>
++                          {r.description || "-"}
++                        </Typography>
++                      </TableCell>
++                      <NoWrapTableCell>
++                        <TimeBadge datetime={r.created_at ?? ""} variant="inherit" />
++                      </NoWrapTableCell>
++                      <NoWrapTableCell align="right">
++                        <Stack direction="row" spacing={0.5} justifyContent="flex-end">
++                          {r.share_id && r.edges?.share && (
++                            <Button
++                              size="small"
++                              color="warning"
++                              onClick={() => handleDeleteShare(r.share_id!)}
++                              disabled={deleteLoading}
++                            >
++                              {t("vas.deleteShare")}
++                            </Button>
++                          )}
++                          <Tooltip title={t("vas.markAsResolved")}>
++                            <IconButton
++                              size="small"
++                              onClick={() => handleDeleteReports([r.id])}
++                              disabled={deleteLoading}
++                            >
++                              <Delete fontSize="small" />
++                            </IconButton>
++                          </Tooltip>
++                        </Stack>
++                      </NoWrapTableCell>
++                    </TableRow>
++                  ))}
++            </TableBody>
++          </Table>
++          <Divider />
++          <TablePagination
++            totalItems={count}
++            page={pageInt}
++            rowsPerPage={pageSizeInt}
++            rowsPerPageOptions={[10, 25, 50, 100]}
++            onChange={(_, p) => setPage(Math.max(1, p).toString())}
++            onRowsPerPageChange={(size) => {
++              setPageSize(size.toString());
++              setPage("1");
++            }}
++          />
++        </TableContainer>
++
++        <UserDialog open={!!userDialogID} userID={userDialogID} onClose={() => setUserDialogID(undefined)} />
++        <ShareDialog open={!!shareDialogID} shareID={shareDialogID} onClose={() => setShareDialogID(undefined)} />
++      </Container>
++    </PageContainer>
++  );
++};
++
++export default AbuseReportList;
+diff --git a/src/component/Admin/AdminBundle.tsx b/src/component/Admin/AdminBundle.tsx
+index c82fb79..7997ee1 100644
+--- a/src/component/Admin/AdminBundle.tsx
++++ b/src/component/Admin/AdminBundle.tsx
+@@ -1,5 +1,7 @@
++import AbuseReportList from "./AbuseReport/AbuseReportList";
+ import DuplicateEntitySetting from "./Entity/DuplicateEntitySetting";
+ import EntitySetting from "./Entity/EntitySetting";
++import EventList from "./Event/EventList";
+ import FileSetting from "./File/FileSetting";
+ import FileSystem from "./FileSystem/Filesystem";
+ import EditGroup from "./Group/EditGroup/EditGroup";
+@@ -18,12 +20,14 @@ import TaskList from "./Task/TaskList";
+ import UserSetting from "./User/UserSetting";
+ 
+ export {
++  AbuseReportList,
+   DuplicateEntitySetting,
+   EditGroup,
+   EditNode,
+   EditOAuthClient,
+   EditStoragePolicy,
+   EntitySetting,
++  EventList,
+   FileSetting,
+   FileSystem,
+   GroupSetting,
+diff --git a/src/component/Admin/Event/EventList.tsx b/src/component/Admin/Event/EventList.tsx
+new file mode 100644
+index 0000000..f0b774e
+--- /dev/null
++++ b/src/component/Admin/Event/EventList.tsx
+@@ -0,0 +1,731 @@
++import { Delete, Download } from "@mui/icons-material";
++import {
++  Badge,
++  Box,
++  Button,
++  Checkbox,
++  Container,
++  DialogContent,
++  Divider,
++  IconButton,
++  Link,
++  Popover,
++  SelectChangeEvent,
++  Skeleton,
++  Stack,
++  Table,
++  TableBody,
++  TableCell,
++  TableContainer,
++  TableHead,
++  TableRow,
++  TableSortLabel,
++  Typography,
++  useMediaQuery,
++  useTheme,
++} from "@mui/material";
++import { DateTimePicker, LocalizationProvider } from "@mui/x-date-pickers";
++import { AdapterDayjs } from "@mui/x-date-pickers/AdapterDayjs";
++import dayjs from "dayjs";
++import { bindPopover, bindTrigger, usePopupState } from "material-ui-popup-state/hooks";
++import { enqueueSnackbar } from "notistack";
++import { useQueryState } from "nuqs";
++import { useCallback, useEffect, useMemo, useState } from "react";
++import { useTranslation } from "react-i18next";
++import {
++  batchDeleteAuditLogs,
++  createAuditLogArchive,
++  deleteAuditLogArchive,
++  getAuditLogArchiveStatus,
++  getAuditLogList,
++  sendCleanupAuditLog,
++} from "../../../api/api";
++import { AdminListService, ArchiveAuditLogResponse, AuditLog } from "../../../api/dashboard";
++import { useAppDispatch } from "../../../redux/hooks";
++import { confirmOperation } from "../../../redux/thunks/dialog";
++import { formatLocalTime } from "../../../util/datetime";
++import {
++  DenseFilledTextField,
++  NoWrapTableCell,
++  SecondaryButton,
++  SquareChip,
++  StyledTableContainerPaper,
++} from "../../Common/StyledComponents";
++import TimeBadge from "../../Common/TimeBadge";
++import UserAvatar from "../../Common/User/UserAvatar";
++import DraggableDialog from "../../Dialogs/DraggableDialog";
++import ArrowSync from "../../Icons/ArrowSync";
++import Broom from "../../Icons/Broom";
++import Filter from "../../Icons/Filter";
++import PageContainer from "../../Pages/PageContainer";
++import PageHeader from "../../Pages/PageHeader";
++import SettingForm from "../../Pages/Setting/SettingForm";
++import TablePagination from "../Common/TablePagination";
++import EntityDialog from "../Entity/EntityDialog/EntityDialog";
++import FileDialog from "../File/FileDialog/FileDialog";
++import { getEventName } from "../Settings/Event/Events";
++import ShareDialog from "../Share/ShareDialog/ShareDialog";
++import { OrderByQuery, OrderDirectionQuery, PageQuery, PageSizeQuery } from "../StoragePolicy/StoragePolicySetting";
++import UserDialog from "../User/UserDialog/UserDialog";
++import EventTypeSelector from "./EventTypeSelector";
++
++const summarizeEvent = (ev: AuditLog, t: (key: string, opts?: Record<string, unknown>) => string): string => {
++  const c = ev.content;
++  if (c?.failed && c.error) {
++    return `${t(`settings.event.${getEventName(ev.type ?? 0)}`, { defaultValue: getEventName(ev.type ?? 0) })}: ${
++      c.error
++    }`;
++  }
++  if (c?.email_to) {
++    return c.email_title ? t("event.emailSend", { title: c.email_title, email: c.email_to }) : c.email_to;
++  }
++  if (c?.new_name && c.from) {
++    return `${c.from} → ${c.new_name}`;
++  }
++  if (c?.from) {
++    return c.from;
++  }
++  if (c?.to) {
++    return c.to;
++  }
++  if (c?.reason) {
++    return c.reason;
++  }
++  return t(`settings.event.${getEventName(ev.type ?? 0)}`, { defaultValue: getEventName(ev.type ?? 0) });
++};
++
++const EventList = () => {
++  const { t } = useTranslation("dashboard");
++  const theme = useTheme();
++  const isMobile = useMediaQuery(theme.breakpoints.down("sm"));
++  const dispatch = useAppDispatch();
++
++  const [loading, setLoading] = useState(true);
++  const [logs, setLogs] = useState<AuditLog[]>([]);
++  const [count, setCount] = useState(0);
++  const [selected, setSelected] = useState<readonly number[]>([]);
++  const [deleteLoading, setDeleteLoading] = useState(false);
++
++  const [page, setPage] = useQueryState(PageQuery, { defaultValue: "1" });
++  const [pageSize, setPageSize] = useQueryState(PageSizeQuery, { defaultValue: "10" });
++  const [orderBy, setOrderBy] = useQueryState(OrderByQuery, { defaultValue: "created_at" });
++  const [orderDirection, setOrderDirection] = useQueryState(OrderDirectionQuery, { defaultValue: "desc" });
++  const [user, setUser] = useQueryState("user", { defaultValue: "" });
++  const [ip, setIp] = useQueryState("ip", { defaultValue: "" });
++  const [type, setType] = useQueryState("type", { defaultValue: "" });
++  const [correlationId, setCorrelationId] = useQueryState("correlation_id", { defaultValue: "" });
++  const [file, setFile] = useQueryState("file", { defaultValue: "" });
++
++  const filterPopupState = usePopupState({ variant: "popover", popupId: "eventFilterPopover" });
++  const [localUser, setLocalUser] = useState(user);
++  const [localIp, setLocalIp] = useState(ip);
++  const [localType, setLocalType] = useState(type);
++  const [localCorrelationId, setLocalCorrelationId] = useState(correlationId);
++  const [localFile, setLocalFile] = useState(file);
++
++  const [detailEvent, setDetailEvent] = useState<AuditLog | null>(null);
++  const [cleanupOpen, setCleanupOpen] = useState(false);
++  const [cleanupBefore, setCleanupBefore] = useState<dayjs.Dayjs | null>(dayjs().subtract(30, "day"));
++  const [cleanupTypes, setCleanupTypes] = useState<number[]>([]);
++  const [cleanupLoading, setCleanupLoading] = useState(false);
++
++  const [archiveOpen, setArchiveOpen] = useState(false);
++  const [archiveBefore, setArchiveBefore] = useState<dayjs.Dayjs | null>(dayjs().subtract(30, "day"));
++  const [archiveAfter, setArchiveAfter] = useState<dayjs.Dayjs | null>(dayjs());
++  const [archiveTypes, setArchiveTypes] = useState<number[]>([]);
++  const [archiveLoading, setArchiveLoading] = useState(false);
++
++  const [userDialogID, setUserDialogID] = useState<number | undefined>();
++  const [fileDialogID, setFileDialogID] = useState<number | undefined>();
++  const [entityDialogID, setEntityDialogID] = useState<number | undefined>();
++  const [shareDialogID, setShareDialogID] = useState<number | undefined>();
++
++  const pageInt = Math.max(1, parseInt(page) || 1);
++  const pageSizeInt = parseInt(pageSize) || 10;
++
++  const activeFilterCount = useMemo(
++    () => [user, ip, type, correlationId, file].filter(Boolean).length,
++    [user, ip, type, correlationId, file],
++  );
++
++  const fetchLogs = useCallback(() => {
++    setLoading(true);
++    setSelected([]);
++    const conditions: Record<string, string> = {};
++    if (user) conditions.user_id = user;
++    if (ip) conditions.ip = ip;
++    if (type) conditions.type = type;
++    if (correlationId) conditions.correlation_id = correlationId;
++    if (file) conditions.file_id = file;
++
++    const req: AdminListService = {
++      page: pageInt,
++      page_size: pageSizeInt,
++      order_by: orderBy,
++      order_direction: orderDirection,
++      conditions,
++    };
++
++    dispatch(getAuditLogList(req))
++      .then((res) => {
++        setLogs(res.logs ?? []);
++        setCount(res.pagination?.total_items ?? 0);
++      })
++      .finally(() => setLoading(false));
++  }, [dispatch, pageInt, pageSizeInt, orderBy, orderDirection, user, ip, type, correlationId, file]);
++
++  useEffect(() => {
++    fetchLogs();
++  }, [fetchLogs]);
++
++  const handleSort = (col: string) => {
++    const isAsc = orderBy === col && orderDirection === "asc";
++    setOrderBy(col);
++    setOrderDirection(isAsc ? "desc" : "asc");
++  };
++
++  const handleSelectAll = (checked: boolean) => {
++    setSelected(checked ? logs.map((l) => l.id) : []);
++  };
++
++  const handleToggleRow = (id: number) => {
++    setSelected((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
++  };
++
++  const handleDeleteIds = async (ids: number[]) => {
++    if (ids.length === 0) return;
++    const msg = ids.length === 1 ? t("event.confirmDelete") : t("event.confirmBatchDelete", { num: ids.length });
++    try {
++      await dispatch(confirmOperation(msg));
++    } catch {
++      return;
++    }
++    setDeleteLoading(true);
++    try {
++      await dispatch(batchDeleteAuditLogs({ ids }));
++      fetchLogs();
++    } finally {
++      setDeleteLoading(false);
++    }
++  };
++
++  const handleCleanup = async () => {
++    if (!cleanupBefore) return;
++    setCleanupLoading(true);
++    try {
++      await dispatch(
++        sendCleanupAuditLog({
++          not_after: cleanupBefore.toISOString(),
++          categories: cleanupTypes.length > 0 ? cleanupTypes : undefined,
++        }),
++      );
++      setCleanupOpen(false);
++      fetchLogs();
++    } finally {
++      setCleanupLoading(false);
++    }
++  };
++
++  const waitForArchive = async (archive: ArchiveAuditLogResponse) => {
++    const downloadDeadline = new Date(archive.expires).getTime();
++    const processingDeadline = Date.now() + 15 * 60 * 1000;
++    let delay = 1000;
++    while (Date.now() < processingDeadline) {
++      const status = await dispatch(getAuditLogArchiveStatus(archive.id));
++      if (status.status === "completed") return true;
++      if (status.status === "failed" || (status.status === "pending" && Date.now() > downloadDeadline)) {
++        enqueueSnackbar({ message: t("event.archiveDownloadFailed"), variant: "error" });
++        return false;
++      }
++      await new Promise((resolve) => window.setTimeout(resolve, delay));
++      delay = Math.min(Math.round(delay * 1.5), 5000);
++    }
++    enqueueSnackbar({ message: t("event.archiveDownloadFailed"), variant: "error" });
++    return false;
++  };
++
++  const handleArchive = async () => {
++    if (!archiveBefore || !archiveAfter || !archiveBefore.isBefore(archiveAfter)) return;
++    setArchiveLoading(true);
++    try {
++      const archive = await dispatch(
++        createAuditLogArchive({
++          not_before: archiveBefore.toISOString(),
++          not_after: archiveAfter.toISOString(),
++          categories: archiveTypes.length > 0 ? archiveTypes : undefined,
++        }),
++      );
++      const iframe = document.createElement("iframe");
++      iframe.hidden = true;
++      iframe.src = archive.url;
++      document.body.appendChild(iframe);
++      try {
++        if (!(await waitForArchive(archive))) return;
++      } finally {
++        window.setTimeout(() => iframe.remove(), 60_000);
++      }
++
++      try {
++        await dispatch(confirmOperation(t("event.confirmDeleteArchivedLogs")));
++      } catch {
++        setArchiveOpen(false);
++        return;
++      }
++
++      await dispatch(deleteAuditLogArchive(archive.id));
++      setArchiveOpen(false);
++      fetchLogs();
++    } finally {
++      setArchiveLoading(false);
++    }
++  };
++
++  const openFilterPopover = () => {
++    setLocalUser(user);
++    setLocalIp(ip);
++    setLocalType(type);
++    setLocalCorrelationId(correlationId);
++    setLocalFile(file);
++  };
++
++  return (
++    <PageContainer>
++      <Container maxWidth="xl">
++        <PageHeader title={t("nav.events")} />
++        <Stack direction="row" spacing={1} sx={{ mb: 2, flexWrap: "wrap", rowGap: 1 }} alignItems="center">
++          <Badge badgeContent={activeFilterCount} color="primary">
++            <SecondaryButton
++              startIcon={<Filter />}
++              {...bindTrigger(filterPopupState)}
++              onClick={(e) => {
++                openFilterPopover();
++                bindTrigger(filterPopupState).onClick(e);
++              }}
++            >
++              {t("user.filter")}
++            </SecondaryButton>
++          </Badge>
++          <SecondaryButton startIcon={<Broom />} onClick={() => setCleanupOpen(true)}>
++            {t("event.cleanup")}
++          </SecondaryButton>
++          <SecondaryButton
++            startIcon={<Download fontSize="small" />}
++            onClick={() => {
++              setArchiveAfter(dayjs());
++              setArchiveOpen(true);
++            }}
++          >
++            {t("event.archive")}
++          </SecondaryButton>
++          <SecondaryButton startIcon={<ArrowSync />} onClick={fetchLogs} disabled={loading}>
++            {t("policy.refresh")}
++          </SecondaryButton>
++          {selected.length > 0 && (
++            <Button
++              variant="contained"
++              color="error"
++              size="small"
++              startIcon={<Delete />}
++              disabled={deleteLoading}
++              onClick={() => handleDeleteIds([...selected])}
++            >
++              {t("event.deleteXEvents", { num: selected.length })}
++            </Button>
++          )}
++        </Stack>
++
++        <Popover
++          {...bindPopover(filterPopupState)}
++          anchorOrigin={{ vertical: "bottom", horizontal: "left" }}
++          slotProps={{ paper: { sx: { p: 2, width: 320, maxWidth: "100%" } } }}
++        >
++          <Stack spacing={2}>
++            <SettingForm title={t("event.userID")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localUser}
++                onChange={(e) => setLocalUser(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("event.ip")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localIp}
++                onChange={(e) => setLocalIp(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("event.type")} noContainer lgWidth={12}>
++              <EventTypeSelector
++                value={
++                  localType
++                    ? localType
++                        .split(",")
++                        .map((x) => parseInt(x, 10))
++                        .filter((n) => !Number.isNaN(n))
++                    : []
++                }
++                onChange={(e: SelectChangeEvent<unknown>) => setLocalType((e.target.value as number[]).join(","))}
++              />
++            </SettingForm>
++            <SettingForm title={t("event.correlationId")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localCorrelationId}
++                onChange={(e) => setLocalCorrelationId(e.target.value)}
++              />
++            </SettingForm>
++            <SettingForm title={t("event.fileID")} noContainer lgWidth={12}>
++              <DenseFilledTextField
++                fullWidth
++                size="small"
++                placeholder={t("user.emptyNoFilter")}
++                value={localFile}
++                onChange={(e) => setLocalFile(e.target.value)}
++              />
++            </SettingForm>
++            <Box display="flex" justifyContent="space-between">
++              <Button
++                variant="outlined"
++                size="small"
++                onClick={() => {
++                  setUser("");
++                  setIp("");
++                  setType("");
++                  setCorrelationId("");
++                  setFile("");
++                  setPage("1");
++                  filterPopupState.close();
++                }}
++              >
++                {t("user.reset")}
++              </Button>
++              <Button
++                variant="contained"
++                size="small"
++                onClick={() => {
++                  setUser(localUser);
++                  setIp(localIp);
++                  setType(localType);
++                  setCorrelationId(localCorrelationId);
++                  setFile(localFile);
++                  setPage("1");
++                  filterPopupState.close();
++                }}
++              >
++                {t("user.apply")}
++              </Button>
++            </Box>
++          </Stack>
++        </Popover>
++
++        <TableContainer component={StyledTableContainerPaper}>
++          <Table size="small" stickyHeader>
++            <TableHead>
++              <TableRow>
++                <TableCell padding="checkbox">
++                  <Checkbox
++                    size="small"
++                    indeterminate={selected.length > 0 && selected.length < logs.length}
++                    checked={logs.length > 0 && selected.length === logs.length}
++                    onChange={(e) => handleSelectAll(e.target.checked)}
++                  />
++                </TableCell>
++                <NoWrapTableCell>
++                  <TableSortLabel
++                    active={orderBy === "id"}
++                    direction={orderBy === "id" ? (orderDirection as "asc" | "desc") : "desc"}
++                    onClick={() => handleSort("id")}
++                  >
++                    ID
++                  </TableSortLabel>
++                </NoWrapTableCell>
++                <NoWrapTableCell>
++                  <TableSortLabel
++                    active={orderBy === "type"}
++                    direction={orderBy === "type" ? (orderDirection as "asc" | "desc") : "desc"}
++                    onClick={() => handleSort("type")}
++                  >
++                    {t("event.type")}
++                  </TableSortLabel>
++                </NoWrapTableCell>
++                <NoWrapTableCell>{t("event.initiator")}</NoWrapTableCell>
++                <NoWrapTableCell>{t("event.event")}</NoWrapTableCell>
++                {!isMobile && <NoWrapTableCell>{t("event.ip")}</NoWrapTableCell>}
++                <NoWrapTableCell>
++                  <TableSortLabel
++                    active={orderBy === "created_at"}
++                    direction={orderBy === "created_at" ? (orderDirection as "asc" | "desc") : "desc"}
++                    onClick={() => handleSort("created_at")}
++                  >
++                    {t("event.datetime")}
++                  </TableSortLabel>
++                </NoWrapTableCell>
++                <NoWrapTableCell align="right">{t("policy.actions")}</NoWrapTableCell>
++              </TableRow>
++            </TableHead>
++            <TableBody>
++              {loading
++                ? Array.from({ length: 6 }).map((_, idx) => (
++                    <TableRow key={idx}>
++                      <TableCell colSpan={isMobile ? 7 : 8}>
++                        <Skeleton height={28} />
++                      </TableCell>
++                    </TableRow>
++                  ))
++                : logs.map((ev) => (
++                    <TableRow key={ev.id} hover sx={{ cursor: "pointer" }} onClick={() => setDetailEvent(ev)}>
++                      <TableCell padding="checkbox" onClick={(e) => e.stopPropagation()}>
++                        <Checkbox
++                          size="small"
++                          checked={selected.includes(ev.id)}
++                          onChange={() => handleToggleRow(ev.id)}
++                        />
++                      </TableCell>
++                      <NoWrapTableCell>{ev.id}</NoWrapTableCell>
++                      <NoWrapTableCell>
++                        <SquareChip
++                          size="small"
++                          label={t(`settings.event.${getEventName(ev.type ?? 0)}`, {
++                            defaultValue: getEventName(ev.type ?? 0),
++                          })}
++                        />
++                      </NoWrapTableCell>
++                      <NoWrapTableCell onClick={(e) => e.stopPropagation()}>
++                        {ev.edges?.user ? (
++                          <Link
++                            component="button"
++                            underline="hover"
++                            sx={{ display: "flex", alignItems: "center", gap: 1 }}
++                            onClick={() => setUserDialogID(ev.edges.user!.id)}
++                          >
++                            <UserAvatar
++                              user={{
++                                id: ev.user_hash_id ?? "",
++                                nickname: ev.edges.user.nick ?? "",
++                                created_at: ev.edges.user.created_at ?? "",
++                              }}
++                              sx={{ width: 22, height: 22 }}
++                            />
++                            <span>{ev.edges.user.nick}</span>
++                          </Link>
++                        ) : (
++                          <Typography variant="body2" color="text.secondary">
++                            {ev.content?.is_system ? "System" : "-"}
++                          </Typography>
++                        )}
++                      </NoWrapTableCell>
++                      <TableCell
++                        sx={{ maxWidth: 360, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
++                      >
++                        <Typography variant="body2" color="text.secondary" noWrap>
++                          {summarizeEvent(ev, t)}
++                        </Typography>
++                      </TableCell>
++                      {!isMobile && (
++                        <NoWrapTableCell>
++                          <Typography variant="body2" color="text.secondary">
++                            {ev.ip || "-"}
++                          </Typography>
++                        </NoWrapTableCell>
++                      )}
++                      <NoWrapTableCell>
++                        <TimeBadge datetime={ev.created_at ?? ""} variant="inherit" />
++                      </NoWrapTableCell>
++                      <NoWrapTableCell align="right" onClick={(e) => e.stopPropagation()}>
++                        <IconButton size="small" onClick={() => handleDeleteIds([ev.id])} disabled={deleteLoading}>
++                          <Delete fontSize="small" />
++                        </IconButton>
++                      </NoWrapTableCell>
++                    </TableRow>
++                  ))}
++            </TableBody>
++          </Table>
++          <Divider />
++          <TablePagination
++            totalItems={count}
++            page={pageInt}
++            rowsPerPage={pageSizeInt}
++            rowsPerPageOptions={[10, 25, 50, 100]}
++            onChange={(_, p) => setPage(Math.max(1, p).toString())}
++            onRowsPerPageChange={(size) => {
++              setPageSize(size.toString());
++              setPage("1");
++            }}
++          />
++        </TableContainer>
++
++        {/* Detail Dialog */}
++        <DraggableDialog
++          title={t("event.eventDialogTitle")}
++          dialogProps={{ open: !!detailEvent, onClose: () => setDetailEvent(null), maxWidth: "sm", fullWidth: true }}
++          showActions={false}
++          showCancel={false}
++        >
++          {detailEvent && (
++            <DialogContent dividers>
++              <Stack spacing={1.5}>
++                <Typography variant="body2">
++                  <strong>{t("event.type")}: </strong>
++                  {t(`settings.event.${getEventName(detailEvent.type ?? 0)}`, {
++                    defaultValue: getEventName(detailEvent.type ?? 0),
++                  })}{" "}
++                  (#{detailEvent.type})
++                </Typography>
++                <Typography variant="body2">
++                  <strong>{t("event.datetime")}: </strong>
++                  {formatLocalTime(detailEvent.created_at ?? "")}
++                </Typography>
++                <Typography variant="body2">
++                  <strong>{t("event.ip")}: </strong>
++                  {detailEvent.ip || "-"}
++                </Typography>
++                <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
++                  <strong>{t("event.correlationId")}: </strong>
++                  {detailEvent.correlation_id || "-"}
++                </Typography>
++                <Typography variant="body2" sx={{ wordBreak: "break-all" }}>
++                  <strong>{t("event.userAgent")}: </strong>
++                  {detailEvent.content?.user_agent || "-"}
++                </Typography>
++                {detailEvent.edges?.user && (
++                  <Typography variant="body2">
++                    <strong>{t("event.linkedUser")}: </strong>
++                    <Link component="button" onClick={() => setUserDialogID(detailEvent.edges.user!.id)}>
++                      {detailEvent.edges.user.nick} (#{detailEvent.edges.user.id})
++                    </Link>
++                  </Typography>
++                )}
++                {detailEvent.edges?.file && (
++                  <Typography variant="body2">
++                    <strong>{t("event.linkedFile")}: </strong>
++                    <Link component="button" onClick={() => setFileDialogID(detailEvent.edges.file!.id)}>
++                      {detailEvent.edges.file.name} (#{detailEvent.edges.file.id})
++                    </Link>
++                  </Typography>
++                )}
++                {detailEvent.edges?.entity && (
++                  <Typography variant="body2">
++                    <strong>{t("event.linkedEntity")}: </strong>
++                    <Link component="button" onClick={() => setEntityDialogID(detailEvent.edges.entity!.id)}>
++                      #{detailEvent.edges.entity.id}
++                    </Link>
++                  </Typography>
++                )}
++                {detailEvent.edges?.share && (
++                  <Typography variant="body2">
++                    <strong>{t("event.linkedShare")}: </strong>
++                    <Link component="button" onClick={() => setShareDialogID(detailEvent.edges.share!.id)}>
++                      #{detailEvent.edges.share.id}
++                    </Link>
++                  </Typography>
++                )}
++                <Divider />
++                <Typography variant="subtitle2">{t("event.rawContent")}</Typography>
++                <Box
++                  component="pre"
++                  sx={{
++                    p: 1.5,
++                    borderRadius: 1,
++                    bgcolor: "action.hover",
++                    fontSize: "0.75rem",
++                    overflowX: "auto",
++                    m: 0,
++                  }}
++                >
++                  {JSON.stringify(detailEvent.content ?? {}, null, 2)}
++                </Box>
++              </Stack>
++            </DialogContent>
++          )}
++        </DraggableDialog>
++
++        {/* Cleanup Dialog */}
++        <DraggableDialog
++          title={t("event.cleanupAuditLog")}
++          dialogProps={{ open: cleanupOpen, onClose: () => setCleanupOpen(false), maxWidth: "sm", fullWidth: true }}
++          showActions
++          showCancel
++          okText={t("event.cleanup")}
++          loading={cleanupLoading}
++          disabled={!cleanupBefore}
++          onAccept={handleCleanup}
++        >
++          <DialogContent>
++            <Stack spacing={2}>
++              <Typography variant="body2" color="text.secondary">
++                {t("event.cleanupAuditLogDescription")}
++              </Typography>
++              <LocalizationProvider dateAdapter={AdapterDayjs}>
++                <DateTimePicker
++                  label={t("event.cleanupNotAfter")}
++                  value={cleanupBefore}
++                  onChange={setCleanupBefore}
++                  slotProps={{ textField: { size: "small", fullWidth: true } }}
++                />
++              </LocalizationProvider>
++              <SettingForm title={t("event.cleanupEventTypes")} noContainer lgWidth={12}>
++                <EventTypeSelector
++                  value={cleanupTypes}
++                  onChange={(e: SelectChangeEvent<unknown>) => setCleanupTypes(e.target.value as number[])}
++                />
++              </SettingForm>
++            </Stack>
++          </DialogContent>
++        </DraggableDialog>
++
++        {/* Archive Dialog */}
++        <DraggableDialog
++          title={t("event.archiveAuditLog")}
++          dialogProps={{ open: archiveOpen, onClose: () => setArchiveOpen(false), maxWidth: "sm", fullWidth: true }}
++          showActions
++          showCancel
++          okText={t("event.archive")}
++          loading={archiveLoading}
++          disabled={!archiveBefore || !archiveAfter || !archiveBefore.isBefore(archiveAfter)}
++          onAccept={handleArchive}
++        >
++          <DialogContent>
++            <Stack spacing={2}>
++              <Typography variant="body2" color="text.secondary">
++                {t("event.archiveAuditLogDescription")}
++              </Typography>
++              <LocalizationProvider dateAdapter={AdapterDayjs}>
++                <DateTimePicker
++                  label={t("event.archiveNotBefore")}
++                  value={archiveBefore}
++                  onChange={setArchiveBefore}
++                  slotProps={{ textField: { size: "small", fullWidth: true } }}
++                />
++                <DateTimePicker
++                  label={t("event.archiveNotAfter")}
++                  value={archiveAfter}
++                  onChange={setArchiveAfter}
++                  slotProps={{ textField: { size: "small", fullWidth: true } }}
++                />
++              </LocalizationProvider>
++              <SettingForm title={t("event.cleanupEventTypes")} noContainer lgWidth={12}>
++                <EventTypeSelector
++                  value={archiveTypes}
++                  onChange={(e: SelectChangeEvent<unknown>) => setArchiveTypes(e.target.value as number[])}
++                />
++              </SettingForm>
++            </Stack>
++          </DialogContent>
++        </DraggableDialog>
++
++        <UserDialog open={!!userDialogID} userID={userDialogID} onClose={() => setUserDialogID(undefined)} />
++        <FileDialog open={!!fileDialogID} fileID={fileDialogID} onClose={() => setFileDialogID(undefined)} />
++        <EntityDialog open={!!entityDialogID} entityID={entityDialogID} onClose={() => setEntityDialogID(undefined)} />
++        <ShareDialog open={!!shareDialogID} shareID={shareDialogID} onClose={() => setShareDialogID(undefined)} />
++      </Container>
++    </PageContainer>
++  );
++};
++
++export default EventList;
+diff --git a/src/component/Admin/Event/EventTypeSelector.tsx b/src/component/Admin/Event/EventTypeSelector.tsx
+new file mode 100644
+index 0000000..3136297
+--- /dev/null
++++ b/src/component/Admin/Event/EventTypeSelector.tsx
+@@ -0,0 +1,58 @@
++import { Box, Chip, ListSubheader, MenuItem, SelectChangeEvent } from "@mui/material";
++import { useTranslation } from "react-i18next";
++import { DenseSelect } from "../../Common/StyledComponents";
++import { eventCategories, getEventName } from "../Settings/Event/Events";
++
++export interface EventTypeSelectorProps {
++  value: number[];
++  onChange: (event: SelectChangeEvent<unknown>) => void;
++  fullWidth?: boolean;
++}
++
++const EventTypeSelector = ({ value, onChange, fullWidth = true }: EventTypeSelectorProps) => {
++  const { t } = useTranslation("dashboard");
++
++  const items: React.ReactNode[] = [];
++  Object.entries(eventCategories).forEach(([catKey, cat]) => {
++    items.push(
++      <ListSubheader key={`hdr-${catKey}`} sx={{ lineHeight: "32px", fontWeight: 600 }}>
++        {t(cat.title)}
++      </ListSubheader>,
++    );
++    cat.events.forEach((ev) => {
++      items.push(
++        <MenuItem key={ev} value={ev} dense>
++          {t(`settings.event.${getEventName(ev)}`, getEventName(ev))}
++        </MenuItem>,
++      );
++    });
++  });
++
++  return (
++    <DenseSelect
++      multiple
++      fullWidth={fullWidth}
++      displayEmpty
++      value={value}
++      onChange={onChange}
++      renderValue={(selected) => {
++        const list = selected as number[];
++        if (!list || list.length === 0) {
++          return <em>{t("event.allEventTypes")}</em>;
++        }
++        return (
++          <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
++            {list.slice(0, 3).map((ev) => (
++              <Chip key={ev} size="small" label={t(`settings.event.${getEventName(ev)}`, getEventName(ev))} />
++            ))}
++            {list.length > 3 && <Chip size="small" label={`+${list.length - 3}`} />}
++          </Box>
++        );
++      }}
++    >
++      {items}
++    </DenseSelect>
++  );
++};
++
++export default EventTypeSelector;
+diff --git a/src/component/Admin/Settings/Captcha/Captcha.tsx b/src/component/Admin/Settings/Captcha/Captcha.tsx
+index e14a011..b128571 100644
+--- a/src/component/Admin/Settings/Captcha/Captcha.tsx
++++ b/src/component/Admin/Settings/Captcha/Captcha.tsx
+@@ -79,6 +79,24 @@ const Captcha = () => {
+                 <NoMarginHelperText>{t("settings.captchaForResetDes")}</NoMarginHelperText>
+               </FormControl>
+             </SettingForm>
++            <SettingForm lgWidth={5}>
++              <FormControl fullWidth>
++                <FormControlLabel
++                  control={
++                    <Switch
++                      checked={isTrueVal(values.abuse_report_captcha)}
++                      onChange={(e) =>
++                        setSettings({
++                          abuse_report_captcha: e.target.checked ? "1" : "0",
++                        })
++                      }
++                    />
++                  }
++                  label={t("settings.captchaForAbuseReport")}
++                />
++                <NoMarginHelperText>{t("settings.captchaForAbuseReportDes")}</NoMarginHelperText>
++              </FormControl>
++            </SettingForm>
+           </SettingSectionContent>
+         </SettingSection>
+         <SettingSection>
+diff --git a/src/component/Admin/Settings/Event/Events.tsx b/src/component/Admin/Settings/Event/Events.tsx
+index 5326c6d..bc858ce 100644
+--- a/src/component/Admin/Settings/Event/Events.tsx
++++ b/src/component/Admin/Settings/Event/Events.tsx
+@@ -7,17 +7,18 @@ import {
+   FormGroup,
+   Grid,
+   Stack,
++  Switch,
+   Typography,
+ } from "@mui/material";
+-import { useContext, useState } from "react";
++import { useCallback, useContext, useEffect, useState } from "react";
+ import { useTranslation } from "react-i18next";
+ import { AuditLogType } from "../../../../api/explorer";
+-import { ProChip } from "../../../Pages/Setting/SettingForm";
+-import ProDialog from "../../Common/ProDialog";
++import Boolset from "../../../../util/boolset";
++import { isTrueVal } from "../../../../session/utils";
+ import { NoMarginHelperText, SettingSection, SettingSectionContent } from "../Settings";
+ import { SettingContext } from "../SettingWrapper";
+ 
+-// Categorize audit events
++// Categorize audit events (excluding payment events per CE policy)
+ export const eventCategories = {
+   system: {
+     title: "settings.systemEvents",
+@@ -101,21 +102,6 @@ export const eventCategories = {
+       AuditLogType.webdav_account_delete,
+     ],
+   },
+-  payment: {
+-    title: "settings.paymentEvents",
+-    description: "settings.paymentEventsDes",
+-    events: [
+-      AuditLogType.payment_created,
+-      AuditLogType.points_change,
+-      AuditLogType.payment_paid,
+-      AuditLogType.payment_fulfilled,
+-      AuditLogType.payment_fulfill_failed,
+-      AuditLogType.storage_added,
+-      AuditLogType.group_changed,
+-      AuditLogType.membership_unsubscribe,
+-      AuditLogType.redeem_gift_code,
+-    ],
+-  },
+   email: {
+     title: "settings.emailEvents",
+     description: "settings.emailEventsDes",
+@@ -123,7 +109,6 @@ export const eventCategories = {
+   },
+ };
+ 
+-// Get event name from AuditLogType
+ export const getEventName = (eventType: number): string => {
+   return Object.entries(AuditLogType).find(([_, value]) => value === eventType)?.[0] || `event_${eventType}`;
+ };
+@@ -131,27 +116,71 @@ export const getEventName = (eventType: number): string => {
+ const Events = () => {
+   const { t } = useTranslation("dashboard");
+   const { formRef, setSettings, values } = useContext(SettingContext);
+-  const [proOpen, setProOpen] = useState(false);
++  const [auditFlags, setAuditFlags] = useState<Boolset>(new Boolset());
++
++  useEffect(() => {
++    setAuditFlags(new Boolset(values.audit_enabled_flags));
++  }, [values.audit_enabled_flags]);
+ 
+-  const handleProClick = (e: React.MouseEvent<HTMLDivElement>) => {
+-    e.preventDefault();
+-    setProOpen(true);
+-  };
++  const handleCheckboxChange = useCallback(
++    (eventType: number, checked: boolean) => {
++      const next = new Boolset(values.audit_enabled_flags);
++      next.set(eventType, checked);
++      setAuditFlags(next);
++      setSettings({ audit_enabled_flags: next.toString() });
++    },
++    [values.audit_enabled_flags, setSettings],
++  );
++
++  const handleCategoryToggle = useCallback(
++    (events: number[], checked: boolean) => {
++      const next = new Boolset(values.audit_enabled_flags);
++      events.forEach((eventType) => next.set(eventType, checked));
++      setAuditFlags(next);
++      setSettings({ audit_enabled_flags: next.toString() });
++    },
++    [values.audit_enabled_flags, setSettings],
++  );
++
++  const isCategoryChecked = useCallback(
++    (events: number[]) => events.every((eventType) => auditFlags.enabled(eventType)),
++    [auditFlags],
++  );
++
++  const isCategoryIndeterminate = useCallback(
++    (events: number[]) => {
++      const count = events.filter((eventType) => auditFlags.enabled(eventType)).length;
++      return count > 0 && count < events.length;
++    },
++    [auditFlags],
++  );
+ 
+   return (
+-    <Box component={"form"} ref={formRef} onSubmit={(e) => e.preventDefault()}>
+-      <ProDialog open={proOpen} onClose={() => setProOpen(false)} />
++    <Box component="form" ref={formRef} onSubmit={(e) => e.preventDefault()}>
+       <Stack spacing={5}>
+         <SettingSection>
+-          <Typography variant="h6" sx={{ display: "flex", alignItems: "center" }}>
+-            {t("settings.auditLog")} <ProChip label="Pro" color="primary" size="small" />
+-          </Typography>
++          <Typography variant="h6">{t("settings.auditLog")}</Typography>
+           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+             {t("settings.auditLogDes")}
+           </Typography>
+ 
++          <SettingSectionContent>
++            <FormControl>
++              <FormControlLabel
++                control={
++                  <Switch
++                    checked={isTrueVal(values.audit_record_ip)}
++                    onChange={(e) => setSettings({ audit_record_ip: e.target.checked ? "1" : "0" })}
++                  />
++                }
++                label={t("settings.auditRecordIP", { defaultValue: "Record client IP address" })}
++              />
++            </FormControl>
++          </SettingSectionContent>
++          <Divider sx={{ mt: 1 }} />
++
+           {Object.entries(eventCategories).map(([categoryKey, category]) => (
+-            <SettingSection key={categoryKey} onClick={handleProClick}>
++            <SettingSection key={categoryKey}>
+               <Box>
+                 <Typography variant="subtitle1">{t(category.title)}</Typography>
+                 <Typography variant="body2" color="text.secondary">
+@@ -163,12 +192,15 @@ const Events = () => {
+                 <FormControl component="fieldset">
+                   <FormGroup>
+                     <FormControlLabel
+-                      slotProps={{
+-                        typography: {
+-                          variant: "body2",
+-                        },
+-                      }}
+-                      control={<Checkbox size={"small"} checked={false} />}
++                      slotProps={{ typography: { variant: "body2" } }}
++                      control={
++                        <Checkbox
++                          size="small"
++                          checked={isCategoryChecked(category.events)}
++                          indeterminate={isCategoryIndeterminate(category.events)}
++                          onChange={(e) => handleCategoryToggle(category.events, e.target.checked)}
++                        />
++                      }
+                       label={t("settings.toggleAll")}
+                     />
+                     <NoMarginHelperText>{t("settings.toggleAllDes")}</NoMarginHelperText>
+@@ -178,12 +210,14 @@ const Events = () => {
+                   {category.events.map((eventType) => (
+                     <Grid item xs={12} sm={6} md={4} lg={3} key={eventType}>
+                       <FormControlLabel
+-                        slotProps={{
+-                          typography: {
+-                            variant: "body2",
+-                          },
+-                        }}
+-                        control={<Checkbox size={"small"} checked={false} />}
++                        slotProps={{ typography: { variant: "body2" } }}
++                        control={
++                          <Checkbox
++                            size="small"
++                            checked={auditFlags.enabled(eventType)}
++                            onChange={(e) => handleCheckboxChange(eventType, e.target.checked)}
++                          />
++                        }
+                         label={t(`settings.event.${getEventName(eventType)}`, getEventName(eventType))}
+                       />
+                     </Grid>
+diff --git a/src/component/Admin/Settings/Settings.tsx b/src/component/Admin/Settings/Settings.tsx
+index be97d22..18bbf18 100644
+--- a/src/component/Admin/Settings/Settings.tsx
++++ b/src/component/Admin/Settings/Settings.tsx
+@@ -206,6 +206,7 @@ const Settings = () => {
+                     "login_captcha",
+                     "reg_captcha",
+                     "forget_captcha",
++                    "abuse_report_captcha",
+                     "captcha_type",
+                     "captcha_mode",
+                     "captcha_ComplexOfNoiseText",
+@@ -323,7 +324,7 @@ const Settings = () => {
+                 </SettingsWrapper>
+               )}
+               {tab === SettingsPageTab.Events && (
+-                <SettingsWrapper settings={[]}>
++                <SettingsWrapper settings={["audit_enabled_flags", "audit_record_ip"]}>
+                   <Events />
+                 </SettingsWrapper>
+               )}
+diff --git a/src/component/Admin/StoragePolicy/StoragePolicyCard.tsx b/src/component/Admin/StoragePolicy/StoragePolicyCard.tsx
+index 63e9cab..d7632d9 100644
+--- a/src/component/Admin/StoragePolicy/StoragePolicyCard.tsx
++++ b/src/component/Admin/StoragePolicy/StoragePolicyCard.tsx
+@@ -136,7 +136,7 @@ const StoragePolicyCard = ({ policy, onRefresh, loading }: StoragePolicyCardProp
+           {policy?.edges.groups?.map((group) => (
+             <SquareChip sx={{ mr: 1 }} key={group.name} label={group.name} size="small" />
+           ))}
+-          {!policy?.edges.groups && (
++          {!policy?.edges.groups?.length && (
+             <Box sx={{ display: "flex", alignItems: "center", minHeight: "25px" }} color={"text.secondary"}>
+               <Info sx={{ mr: 0.5, fontSize: 20 }} />
+               <Typography variant="caption">{t("policy.noGroupBinded")}</Typography>
+diff --git a/src/component/FileManager/Dialogs/Dialogs.tsx b/src/component/FileManager/Dialogs/Dialogs.tsx
+index f43fbca..c980b6c 100644
+--- a/src/component/FileManager/Dialogs/Dialogs.tsx
++++ b/src/component/FileManager/Dialogs/Dialogs.tsx
+@@ -36,6 +36,7 @@ import React from "react";
+ import ColumnSetting from "../Explorer/ListView/ColumnSetting.tsx";
+ import DirectLinks from "./DirectLinks/DirectLinks.tsx";
+ import DirectLinksControl from "./DirectLinksControl.tsx";
++import ReportAbuseDialog from "./ReportAbuseDialog.tsx";
+ 
+ const Dialogs = () => {
+   const showCreateArchive = useAppSelector((state) => state.globalState.createArchiveDialogOpen);
+@@ -50,6 +51,7 @@ const Dialogs = () => {
+   const archivePreview = useAppSelector((state) => state.globalState.archiveViewer);
+   const modelViewer = useAppSelector((state) => state.globalState.modelViewer);
+   const desktopMountSetup = useAppSelector((state) => state.globalState.desktopMountSetupDialogOpen);
++  const reportAbuse = useAppSelector((state) => state.globalState.reportAbuseDialogOpen);
+ 
+   return (
+     <>
+@@ -89,6 +91,7 @@ const Dialogs = () => {
+       {archivePreview != undefined && <ArchivePreview />}
+       {modelViewer != undefined && <ModelViewer />}
+       {desktopMountSetup != undefined && <DesktopMountSetup />}
++      {reportAbuse != undefined && <ReportAbuseDialog />}
+     </>
+   );
+ };
+diff --git a/src/component/FileManager/Dialogs/ReportAbuseDialog.tsx b/src/component/FileManager/Dialogs/ReportAbuseDialog.tsx
+new file mode 100644
+index 0000000..ef9848d
+--- /dev/null
++++ b/src/component/FileManager/Dialogs/ReportAbuseDialog.tsx
+@@ -0,0 +1,139 @@
++import { Box, DialogContent, ListItemText, Stack, Typography } from "@mui/material";
++import { enqueueSnackbar } from "notistack";
++import { useCallback, useEffect, useMemo, useRef, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { sendCreateAbuseReport } from "../../../api/api";
++import { useAppDispatch, useAppSelector } from "../../../redux/hooks";
++import { closeReportAbuseDialog } from "../../../redux/globalStateSlice";
++import { Captcha, CaptchaParams } from "../../Common/Captcha/Captcha";
++import { DefaultCloseAction } from "../../Common/Snackbar/snackbar";
++import { DenseFilledTextField, DenseSelect } from "../../Common/StyledComponents";
++import UserAvatar from "../../Common/User/UserAvatar";
++import DraggableDialog from "../../Dialogs/DraggableDialog";
++import SettingForm from "../../Pages/Setting/SettingForm";
++import { SquareMenuItem } from "../ContextMenu/ContextMenu";
++
++const ReportAbuseDialog = () => {
++  const { t } = useTranslation();
++  const dispatch = useAppDispatch();
++  const open = useAppSelector((state) => state.globalState.reportAbuseDialogOpen);
++  const share = useAppSelector((state) => state.globalState.reportAbuseDialogShare);
++  const user = useAppSelector((state) => state.globalState.reportAbuseDialogUser);
++  const fileUri = useAppSelector((state) => state.globalState.reportAbuseDialogFileUri);
++  const captchaEnabled = useAppSelector((state) => state.siteConfig.basic?.config?.abuse_report_captcha);
++
++  const [category, setCategory] = useState(0);
++  const [description, setDescription] = useState("");
++  const [loading, setLoading] = useState(false);
++  const [captchaGen, setCaptchaGen] = useState(0);
++  const captchaState = useRef<CaptchaParams>({});
++
++  useEffect(() => {
++    if (open) {
++      setCategory(0);
++      setDescription("");
++      captchaState.current = {};
++      if (captchaEnabled) {
++        setCaptchaGen((g) => g + 1);
++      }
++    }
++  }, [open, share?.id, user?.id, fileUri, captchaEnabled]);
++
++  const reasonOptions = useMemo(() => {
++    const raw = t("application:vas.reportReasonOptions", { returnObjects: true });
++    return Array.isArray(raw) ? (raw as string[]) : [];
++  }, [t]);
++
++  const onClose = useCallback(() => {
++    dispatch(closeReportAbuseDialog());
++  }, [dispatch]);
++
++  const onSubmit = useCallback(async () => {
++    setLoading(true);
++    try {
++      await dispatch(
++        sendCreateAbuseReport({
++          category,
++          description: description.trim(),
++          share_id: share?.id,
++          file_uri: fileUri ?? share?.source_uri,
++          user_id: user?.id,
++          ...(captchaEnabled ? captchaState.current : {}),
++        }),
++      );
++      enqueueSnackbar({
++        message: t("application:vas.reportAbuseSuccess"),
++        variant: "success",
++        action: DefaultCloseAction,
++      });
++      setDescription("");
++      setCategory(0);
++      onClose();
++    } catch {
++      if (captchaEnabled) {
++        setCaptchaGen((g) => g + 1);
++      }
++    } finally {
++      setLoading(false);
++    }
++  }, [dispatch, category, description, share, user, fileUri, captchaEnabled, t, onClose]);
++
++  return (
++    <DraggableDialog
++      title={t("application:vas.report")}
++      dialogProps={{
++        open: !!open,
++        onClose,
++        maxWidth: "sm",
++        fullWidth: true,
++      }}
++      showActions
++      showCancel
++      loading={loading}
++      onAccept={onSubmit}
++    >
++      <DialogContent>
++        <Stack spacing={2}>
++          <SettingForm title={t("application:vas.reportTarget")} noContainer lgWidth={12}>
++            <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
++              {user && !share && <UserAvatar user={user} sx={{ width: 24, height: 24 }} />}
++              <Typography variant="body2" color="text.secondary" sx={{ wordBreak: "break-all" }}>
++                {share ? `${share.name ?? share.id} (${share.id})` : user?.nickname ?? user?.id ?? "-"}
++              </Typography>
++            </Box>
++          </SettingForm>
++          <SettingForm title={t("application:vas.reportReason")} noContainer lgWidth={12}>
++            <DenseSelect fullWidth value={category} onChange={(e) => setCategory(Number(e.target.value))}>
++              {reasonOptions.map((label, idx) => (
++                <SquareMenuItem key={idx} value={idx}>
++                  <ListItemText primary={label} slotProps={{ primary: { variant: "body2" } }} />
++                </SquareMenuItem>
++              ))}
++            </DenseSelect>
++          </SettingForm>
++          <SettingForm title={t("application:vas.reportDescription")} noContainer lgWidth={12}>
++            <DenseFilledTextField
++              fullWidth
++              multiline
++              minRows={3}
++              value={description}
++              onChange={(e) => setDescription(e.target.value)}
++            />
++          </SettingForm>
++          {captchaEnabled && (
++            <Box>
++              <Captcha
++                generation={captchaGen}
++                onStateChange={(s) => {
++                  captchaState.current = s;
++                }}
++              />
++            </Box>
++          )}
++        </Stack>
++      </DialogContent>
++    </DraggableDialog>
++  );
++};
++
++export default ReportAbuseDialog;
+diff --git a/src/component/FileManager/TopBar/MoreActionMenu.tsx b/src/component/FileManager/TopBar/MoreActionMenu.tsx
+index db3c570..9d04cab 100644
+--- a/src/component/FileManager/TopBar/MoreActionMenu.tsx
++++ b/src/component/FileManager/TopBar/MoreActionMenu.tsx
+@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
+ import { clearSelected } from "../../../redux/fileManagerSlice.ts";
+ import { useAppDispatch, useAppSelector } from "../../../redux/hooks.ts";
+ import { createShareShortcut, isMacbook } from "../../../redux/thunks/file.ts";
++import { openReportAbuseShareDialog } from "../../../redux/thunks/dialog.ts";
+ import { inverseSelection, pinCurrentView, refreshFileList, selectAll } from "../../../redux/thunks/filemanager.ts";
+ import SessionManager from "../../../session";
+ import { Filesystem } from "../../../util/uri.ts";
+@@ -17,6 +18,7 @@ import BorderInside from "../../Icons/BorderInside.tsx";
+ import FolderLink from "../../Icons/FolderLink.tsx";
+ import PinOutlined from "../../Icons/PinOutlined.tsx";
+ import StorageOutlined from "../../Icons/StorageOutlined.tsx";
++import WarningOutlined from "../../Icons/WarningOutlined.tsx";
+ import { DenseDivider, SquareMenu, SquareMenuItem } from "../ContextMenu/ContextMenu.tsx";
+ import { FileManagerIndex } from "../FileManager.tsx";
+ import { FmIndexContext } from "../FmIndexContext.tsx";
+@@ -46,6 +48,11 @@ const MoreActionMenu = ({ onClose, ...rest }: MenuProps) => {
+     onClose && onClose({}, "escapeKeyDown");
+   }, [dispatch, onClose, fmIndex]);
+ 
++  const onReportAbuseClicked = useCallback(() => {
++    dispatch(openReportAbuseShareDialog(fmIndex));
++    onClose && onClose({}, "escapeKeyDown");
++  }, [dispatch, onClose, fmIndex]);
++
+   const onSelectAllClicked = useCallback(() => {
+     onClose && onClose({}, "escapeKeyDown");
+     dispatch(selectAll(fmIndex));
+@@ -118,6 +125,14 @@ const MoreActionMenu = ({ onClose, ...rest }: MenuProps) => {
+           <ListItemText>{t("application:fileManager.saveShortcut")}</ListItemText>
+         </SquareMenuItem>
+       )}
++      {fs == Filesystem.share && (
++        <SquareMenuItem onClick={onReportAbuseClicked}>
++          <ListItemIcon>
++            <WarningOutlined fontSize="small" />
++          </ListItemIcon>
++          <ListItemText>{t("application:vas.report")}</ListItemText>
++        </SquareMenuItem>
++      )}
+       {isLogin && <DenseDivider />}
+       <SquareMenuItem onClick={onSelectAllClicked}>
+         <ListItemIcon>
+diff --git a/src/component/Frame/NavBar/PageNavigation.tsx b/src/component/Frame/NavBar/PageNavigation.tsx
+index 458ec32..5360f84 100644
+--- a/src/component/Frame/NavBar/PageNavigation.tsx
++++ b/src/component/Frame/NavBar/PageNavigation.tsx
+@@ -222,13 +222,11 @@ AdminNavigationItems = [
+     label: "dashboard:nav.events",
+     icon: [SendLoggingFilled, SendLogging],
+     path: "/admin/event",
+-    pro: true,
+   },
+   {
+     label: "dashboard:nav.abuseReport",
+     icon: [Warning, WarningOutlined],
+     path: "/admin/abuse",
+-    pro: true,
+   },
+   {
+     label: "dashboard:nav.oauthClients",
+diff --git a/src/component/Frame/NavBar/UserAction.tsx b/src/component/Frame/NavBar/UserAction.tsx
+index ab79422..dea7aa2 100644
+--- a/src/component/Frame/NavBar/UserAction.tsx
++++ b/src/component/Frame/NavBar/UserAction.tsx
+@@ -19,7 +19,7 @@ import { useTranslation } from "react-i18next";
+ import { useNavigate } from "react-router-dom";
+ import { GroupPermission } from "../../../api/user.ts";
+ import { useAppDispatch } from "../../../redux/hooks.ts";
+-import { signout } from "../../../redux/thunks/session.ts";
++import { setTargetSession, signout } from "../../../redux/thunks/session.ts";
+ import SessionManager, { Session } from "../../../session";
+ import { GroupBS } from "../../../session/utils.ts";
+ import UserAvatar from "../../Common/User/UserAvatar.tsx";
+@@ -29,6 +29,7 @@ import Person from "../../Icons/Person.tsx";
+ import SettingsOutlined from "../../Icons/SettingsOutlined.tsx";
+ import SignOut from "../../Icons/SignOut.tsx";
+ import WrenchSettings from "../../Icons/WrenchSettings.tsx";
++import { SessionSelection } from "../../Pages/Login/Phases/PhaseSelectSession.tsx";
+ 
+ const StyledTypography = styled(Typography)(() => ({
+   lineHeight: 1,
+@@ -52,8 +53,18 @@ const UserPopover = ({ open, onClose, ...rest }: PopoverProps) => {
+ 
+   const signWithHint = (email: string) => {
+     navigate("/session?phase=email&email=" + encodeURIComponent(email));
++    onClose && onClose({}, "backdropClick");
+   };
+ 
++  const switchSession = useCallback(
++    (session: Session) => {
++      onClose && onClose({}, "backdropClick");
++      dispatch(setTargetSession(session));
++      window.location.assign("/home");
++    },
++    [dispatch, onClose],
++  );
++
+   const signOut = useCallback(() => {
+     dispatch(signout());
+     onClose && onClose({}, "backdropClick");
+@@ -113,6 +124,20 @@ const UserPopover = ({ open, onClose, ...rest }: PopoverProps) => {
+         </StyledTypography>
+       </Box>
+       <Divider />
++      <Box sx={{ maxHeight: 240, overflowY: "auto" }}>
++        <SessionSelection
++          current={user}
++          variant="list"
++          switchSession={switchSession}
++          loginWithHint={signWithHint}
++          onAllSessionRemoved={() => {}}
++          onLoginWithOtherAccount={() => {
++            onClose && onClose({}, "backdropClick");
++            navigate("/session?phase=email");
++          }}
++        />
++      </Box>
++      <Divider />
+       <MenuList dense sx={{ mx: 0.5 }}>
+         {isAdmin && (
+           <SquareMenuItem onClick={openDashboard}>
+diff --git a/src/component/Pages/Login/Phases/PhaseSelectSession.tsx b/src/component/Pages/Login/Phases/PhaseSelectSession.tsx
+new file mode 100644
+index 0000000..dc1f4c1
+--- /dev/null
++++ b/src/component/Pages/Login/Phases/PhaseSelectSession.tsx
+@@ -0,0 +1,194 @@
++import {
++  Avatar,
++  Box,
++  IconButton,
++  List,
++  ListItem,
++  ListItemAvatar,
++  ListItemButton,
++  ListItemText,
++  Tooltip,
++} from "@mui/material";
++import { useCallback, useEffect, useState } from "react";
++import { useTranslation } from "react-i18next";
++import { sendSignout } from "../../../../api/api.ts";
++import { User } from "../../../../api/user.ts";
++import dayjs from "dayjs";
++import { useAppDispatch } from "../../../../redux/hooks.ts";
++import { refreshUserSession } from "../../../../redux/thunks/session.ts";
++import SessionManager, { Session } from "../../../../session";
++import { SquareChip } from "../../../Common/StyledComponents.tsx";
++import UserAvatar from "../../../Common/User/UserAvatar.tsx";
++import Add from "../../../Icons/Add.tsx";
++import Delete from "../../../Icons/Delete.tsx";
++
++export interface SessionSelectionProps {
++  switchSession: (session: Session) => void;
++  loginWithHint?: (email: string) => void;
++  onAllSessionRemoved: () => void;
++  onLoginWithOtherAccount: () => void;
++  current?: User;
++  variant?: "popover" | "list";
++}
++
++export const SessionSelection = ({
++  switchSession,
++  loginWithHint,
++  onAllSessionRemoved,
++  onLoginWithOtherAccount,
++  current,
++  variant = "popover",
++}: SessionSelectionProps) => {
++  const { t } = useTranslation();
++  const dispatch = useAppDispatch();
++  const [sessions, setSessions] = useState<Session[]>(() => SessionManager.validSession());
++
++  useEffect(() => {
++    setSessions(SessionManager.validSession());
++  }, []);
++
++  const handleRemove = useCallback(
++    (session: Session) => {
++      if (!session.signedOut && session.token?.refresh_token) {
++        void dispatch(sendSignout({ refresh_token: session.token.refresh_token })).catch(() => {});
++      }
++      SessionManager.removeSession(session.user.id);
++      const next = SessionManager.validSession();
++      setSessions(next);
++      if (next.length === 0) {
++        onAllSessionRemoved();
++      }
++    },
++    [dispatch, onAllSessionRemoved],
++  );
++
++  const isList = variant === "list";
++  const iconMinWidth = isList ? 46 : 56;
++  const visibleSessions = sessions.filter((s) => (current ? s.user.id !== current.id : true));
++
++  return (
++    <List sx={{ width: "100%" }} dense={isList}>
++      {visibleSessions.map((session) => (
++        <ListItem
++          key={session.user.id}
++          disablePadding
++          secondaryAction={
++            <Tooltip title={t("login.logout")}>
++              <IconButton
++                edge="end"
++                size={isList ? "small" : undefined}
++                aria-label="remove-session"
++                onClick={() => handleRemove(session)}
++              >
++                <Delete fontSize={isList ? "small" : undefined} />
++              </IconButton>
++            </Tooltip>
++          }
++        >
++          <ListItemButton
++            onClick={() => {
++              const refreshExpired =
++                !!session.token?.refresh_expires && dayjs(session.token.refresh_expires).isBefore(dayjs());
++              if (session.signedOut || refreshExpired) {
++                if (session.user.email) {
++                  loginWithHint?.(session.user.email);
++                } else {
++                  onLoginWithOtherAccount();
++                }
++              } else {
++                switchSession(session);
++              }
++            }}
++          >
++            <ListItemAvatar sx={{ minWidth: iconMinWidth }}>
++              <UserAvatar sx={isList ? { width: 30, height: 30 } : undefined} user={session.user} />
++            </ListItemAvatar>
++            <ListItemText
++              sx={isList ? { my: 0 } : undefined}
++              primary={
++                <Box sx={{ display: "flex", alignItems: "center", gap: 1 }}>
++                  <span>{session.user.nickname}</span>
++                  {session.signedOut && (
++                    <SquareChip
++                      size="small"
++                      sx={{
++                        height: "initial",
++                        fontSize: (theme) => (isList ? theme.typography.caption.fontSize : undefined),
++                      }}
++                      label={t("navbar.notLoginIn")}
++                    />
++                  )}
++                </Box>
++              }
++              secondary={session.user.email}
++              slotProps={{
++                primary: { variant: isList ? "body2" : undefined },
++                secondary: {
++                  sx: { wordBreak: "break-all" },
++                  variant: isList ? "caption" : "body2",
++                },
++              }}
++            />
++          </ListItemButton>
++        </ListItem>
++      ))}
++      <ListItem disablePadding>
++        <ListItemButton onClick={onLoginWithOtherAccount}>
++          <ListItemAvatar sx={{ minWidth: iconMinWidth }}>
++            <Avatar
++              sx={{
++                bgcolor: (theme) => theme.palette.action.active,
++                ...(isList ? { width: 30, height: 30 } : {}),
++              }}
++            >
++              <Add fontSize={isList ? "small" : undefined} />
++            </Avatar>
++          </ListItemAvatar>
++          <ListItemText
++            sx={isList ? { my: 1 } : undefined}
++            primary={t("login.useOtherAccount")}
++            slotProps={{ primary: { variant: isList ? "body2" : undefined } }}
++          />
++        </ListItemButton>
++      </ListItem>
++    </List>
++  );
++};
++
++export interface PhaseSelectSessionProps {
++  onLoginWithOtherAccount: (email?: string) => void;
++  onAllSessionRemoved?: () => void;
++  redirect?: string | null;
++  onSessionSwitch?: (session: Session) => void;
++}
++
++const PhaseSelectSession = ({
++  onLoginWithOtherAccount,
++  onAllSessionRemoved,
++  redirect,
++  onSessionSwitch,
++}: PhaseSelectSessionProps) => {
++  const dispatch = useAppDispatch();
++
++  const handleSwitch = useCallback(
++    (session: Session) => {
++      if (onSessionSwitch) {
++        onSessionSwitch(session);
++      } else {
++        dispatch(refreshUserSession(session, redirect ?? null));
++      }
++    },
++    [dispatch, redirect, onSessionSwitch],
++  );
++
++  return (
++    <SessionSelection
++      switchSession={handleSwitch}
++      loginWithHint={(email) => onLoginWithOtherAccount(email)}
++      onAllSessionRemoved={() => (onAllSessionRemoved ? onAllSessionRemoved() : onLoginWithOtherAccount())}
++      onLoginWithOtherAccount={() => onLoginWithOtherAccount()}
++    />
++  );
++};
++
++export default PhaseSelectSession;
+diff --git a/src/component/Pages/Login/Signin/SignIn.tsx b/src/component/Pages/Login/Signin/SignIn.tsx
+index 8bd172e..76a0ad1 100644
+--- a/src/component/Pages/Login/Signin/SignIn.tsx
++++ b/src/component/Pages/Login/Signin/SignIn.tsx
+@@ -30,6 +30,7 @@ import PhaseCollectEmail from "../Phases/PhaseCollectEmail.tsx";
+ import PhaseCollectPassword from "../Phases/PhaseCollectPassword.tsx";
+ import PhaseConsent from "../Phases/PhaseConsent.tsx";
+ import PhaseForgetPassword from "../Phases/PhaseForgetPassword.tsx";
++import PhaseSelectSession from "../Phases/PhaseSelectSession.tsx";
+ import PhaseSignupNeeded from "../Phases/PhaseSignupNeeded.tsx";
+ import "../SideTransition.css";
+ 
+@@ -37,6 +38,7 @@ import "../SideTransition.css";
+ export const OAUTH_REDIRECT_KEY = "oauth_redirect_url";
+ 
+ enum EmailLoginPhase {
++  SelectSession,
+   CollectEmail,
+   CollectPassword,
+   SignupNeeded,
+@@ -88,6 +90,7 @@ const EmailLogin = ({ oauthConsent }: SignInProps) => {
+   const app = useAppSelector((state) => state.globalState.oauthApp);
+ 
+   const [phase, setPhase] = useState<EmailLoginPhase>(EmailLoginPhase.CollectEmail);
++  const [useSessionSelection, setUseSessionSelection] = useState(false);
+   const [email, setEmail] = useState("");
+   const [pwd, setPwd] = useState("");
+   const [otp, setOTP] = useState("");
+@@ -320,6 +323,19 @@ const EmailLogin = ({ oauthConsent }: SignInProps) => {
+         if (!registration) return;
+         if (SessionManager.currentLoginOrNull()) {
+           await checkAndProceed(registration);
++        } else if (SessionManager.validSession().length > 0) {
++          setUseSessionSelection(true);
++          setPhase(EmailLoginPhase.SelectSession);
++        }
++      } else {
++        const phaseParam = query.get("phase");
++        const emailParam = query.get("email");
++        if (emailParam) {
++          setEmail(emailParam);
++        }
++        if (phaseParam !== "email" && SessionManager.validSession().length > 0) {
++          setUseSessionSelection(true);
++          setPhase(EmailLoginPhase.SelectSession);
+         }
+       }
+     };
+@@ -344,13 +360,21 @@ const EmailLogin = ({ oauthConsent }: SignInProps) => {
+       showBackButton: false,
+     };
+     switch (phase) {
+-      case EmailLoginPhase.CollectEmail:
++      case EmailLoginPhase.SelectSession:
+         phaseSetting = {
+           title: t("login.siginToYourAccount"),
+           nextButtonText: t("login.continue"),
+           showBackButton: false,
+         };
+         break;
++      case EmailLoginPhase.CollectEmail:
++        phaseSetting = {
++          title: t("login.siginToYourAccount"),
++          nextButtonText: t("login.continue"),
++          showBackButton: useSessionSelection,
++          previous: EmailLoginPhase.SelectSession,
++        };
++        break;
+       case EmailLoginPhase.SignupNeeded:
+         phaseSetting = {
+           title: t("login.siginToYourAccount"),
+@@ -425,7 +449,7 @@ const EmailLogin = ({ oauthConsent }: SignInProps) => {
+       ),
+     };
+     return phaseSetting;
+-  }, [phase, t, loading, sendConsent]);
++  }, [phase, t, loading, useSessionSelection, sendConsent]);
+ 
+   // Render OAuth error state
+   if (oauthError) {
+@@ -464,6 +488,21 @@ const EmailLogin = ({ oauthConsent }: SignInProps) => {
+             key={phase}
+           >
+             <Box>
++              {phase === EmailLoginPhase.SelectSession && (
++                <PhaseSelectSession
++                  redirect={query.get("redirect")}
++                  onAllSessionRemoved={() => {
++                    setUseSessionSelection(false);
++                    setPhase(EmailLoginPhase.CollectEmail);
++                  }}
++                  onLoginWithOtherAccount={(hint) => {
++                    if (hint) {
++                      setEmail(hint);
++                    }
++                    setPhase(EmailLoginPhase.CollectEmail);
++                  }}
++                />
++              )}
+               {phase === EmailLoginPhase.CollectPassword && (
+                 <PhaseCollectPassword
+                   email={email}
+diff --git a/src/component/Pages/Profile/Profile.tsx b/src/component/Pages/Profile/Profile.tsx
+index bcf75bd..19b08d7 100644
+--- a/src/component/Pages/Profile/Profile.tsx
++++ b/src/component/Pages/Profile/Profile.tsx
+@@ -1,10 +1,12 @@
+ import * as React from "react";
+ import { useCallback, useEffect, useState } from "react";
+-import { Box, Container, FormControl, Grid, ListItemText, SelectChangeEvent } from "@mui/material";
++import { Box, Button, Container, FormControl, Grid, ListItemText, SelectChangeEvent } from "@mui/material";
+ import { useTranslation } from "react-i18next";
+ import PageHeader from "../PageHeader.tsx";
+ import { getUserShares } from "../../../api/api.ts";
+ import { useAppDispatch } from "../../../redux/hooks.ts";
++import { openReportAbuseUserDialog } from "../../../redux/thunks/dialog.ts";
++import WarningOutlined from "../../Icons/WarningOutlined.tsx";
+ import Nothing from "../../Common/Nothing.tsx";
+ import { setSelected } from "../../../redux/fileManagerSlice.ts";
+ import { Share } from "../../../api/explorer.ts";
+@@ -14,6 +16,7 @@ import ShareCard from "../Shares/ShareCard.tsx";
+ import { useParams } from "react-router-dom";
+ import { ShareLinksInProfileLevel, User } from "../../../api/user.ts";
+ import { loadUserInfo } from "../../../redux/thunks/session.ts";
++import SessionManager from "../../../session";
+ import { UserProfile } from "../../Common/User/UserPopover.tsx";
+ import PageContainer from "../PageContainer.tsx";
+ 
+@@ -95,7 +98,22 @@ const Profile = () => {
+   return (
+     <PageContainer>
+       <Container maxWidth="lg">
+-        <PageHeader title={user?.nickname ?? "-"} />
++        <PageHeader
++          title={user?.nickname ?? "-"}
++          secondaryAction={
++            user &&
++            SessionManager.currentLoginOrNull()?.user.id !== user.id && (
++              <Button
++                variant="outlined"
++                size="small"
++                startIcon={<WarningOutlined fontSize="small" />}
++                onClick={() => dispatch(openReportAbuseUserDialog(user))}
++              >
++                {t("application:vas.report")}
++              </Button>
++            )
++          }
++        />
+         <Box
+           sx={{
+             backgroundColor: (theme) =>
+diff --git a/src/component/Pages/Setting/PreferenceSetting.tsx b/src/component/Pages/Setting/PreferenceSetting.tsx
+index 5a8a5d2..fe78fbb 100644
+--- a/src/component/Pages/Setting/PreferenceSetting.tsx
++++ b/src/component/Pages/Setting/PreferenceSetting.tsx
+@@ -82,6 +82,9 @@ const PreferenceSetting = ({ setting, setSetting }: PreferenceSettingProps) => {
+   const [autoExpandTreeView, setAutoExpandTreeView] = useState(
+     SessionManager.getWithFallback(UserSettings.TreeViewAutoExpand),
+   );
++  const [notifyStoragePolicyChange, setNotifyStoragePolicyChange] = useState(
++    SessionManager.getWithFallback(UserSettings.NotifyStoragePolicyChange),
++  );
+   const [folderClickAction, setFolderClickAction] = useState(
+     SessionManager.getWithFallback(UserSettings.FolderClickAction),
+   );
+@@ -183,6 +186,11 @@ const PreferenceSetting = ({ setting, setSetting }: PreferenceSettingProps) => {
+     SessionManager.set(UserSettings.TreeViewAutoExpand, e.target.checked);
+   };
+ 
++  const onNotifyStoragePolicyChangeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
++    setNotifyStoragePolicyChange(e.target.checked);
++    SessionManager.set(UserSettings.NotifyStoragePolicyChange, e.target.checked);
++  };
++
+   const onFolderClickActionChange = (_e: React.MouseEvent<HTMLElement>, value: string | null) => {
+     if (value) {
+       setFolderClickAction(value);
+@@ -353,6 +361,15 @@ const PreferenceSetting = ({ setting, setSetting }: PreferenceSettingProps) => {
+         />
+         <FormHelperText>{t("setting.autoExpandTreeViewDes")}</FormHelperText>
+       </SettingForm>
++      <SettingForm title={t("fileManager.storagePolicy")} lgWidth={12}>
++        <SmallFormControlLabel
++          control={
++            <Checkbox size="small" checked={notifyStoragePolicyChange} onChange={onNotifyStoragePolicyChangeChange} />
++          }
++          label={t("application:setting.notifyStoragePolicyChange")}
++        />
++        <FormHelperText>{t("setting.notifyStoragePolicyChangeDes")}</FormHelperText>
++      </SettingForm>
+       <SettingForm title={t("setting.folderClickAction")} lgWidth={12}>
+         <ToggleButtonGroup
+           color="primary"
+diff --git a/src/hooks/useNavigation.tsx b/src/hooks/useNavigation.tsx
+index b3cb88c..02d0924 100644
+--- a/src/hooks/useNavigation.tsx
++++ b/src/hooks/useNavigation.tsx
+@@ -2,6 +2,7 @@ import { useEffect } from "react";
+ import { FileManagerIndex } from "../component/FileManager/FileManager.tsx";
+ import { useAppDispatch, useAppSelector } from "../redux/hooks.ts";
+ import {
++  alertStoragePolicyChange,
+   beforePathChange,
+   checkOpenViewerQuery,
+   checkReadMeEnabled,
+@@ -39,6 +40,9 @@ const useNavigation = (index: number, initialPath?: string) => {
+       dispatch(navigateReconcile(index)).then(() => {
+         dispatch(checkReadMeEnabled(index));
+         dispatch(checkOpenViewerQuery(index));
++        if (index === FileManagerIndex.main) {
++          dispatch(alertStoragePolicyChange(index));
++        }
+       });
+       dispatch(beforePathChange(index));
+     }
+diff --git a/src/redux/globalStateSlice.ts b/src/redux/globalStateSlice.ts
+index 0811043..eaa0f05 100644
+--- a/src/redux/globalStateSlice.ts
++++ b/src/redux/globalStateSlice.ts
+@@ -208,6 +208,12 @@ export interface GlobalStateSlice {
+   relocateDialogOpen?: boolean;
+   relocateDialogFiles?: FileResponse[];
+ 
++  // Report abuse dialog
++  reportAbuseDialogOpen?: boolean;
++  reportAbuseDialogShare?: Share;
++  reportAbuseDialogUser?: User;
++  reportAbuseDialogFileUri?: string;
++
+   // Extract archive dialog
+   extractArchiveDialogOpen?: boolean;
+   extractArchiveDialogFile?: FileResponse;
+@@ -357,6 +363,18 @@ export const globalStateSlice = createSlice({
+     closeShareReadme: (state) => {
+       state.shareReadmeOpen = false;
+     },
++    setReportAbuseDialog: (
++      state,
++      action: PayloadAction<{ open: boolean; share?: Share; user?: User; fileUri?: string }>,
++    ) => {
++      state.reportAbuseDialogOpen = action.payload.open;
++      state.reportAbuseDialogShare = action.payload.share;
++      state.reportAbuseDialogUser = action.payload.user;
++      state.reportAbuseDialogFileUri = action.payload.fileUri;
++    },
++    closeReportAbuseDialog: (state) => {
++      state.reportAbuseDialogOpen = false;
++    },
+     setDirectLinkManagementDialog: (
+       state,
+       action: PayloadAction<{ open: boolean; file?: FileResponse; highlight?: string }>,
+@@ -1009,4 +1027,6 @@ export const {
+   closeDesktopMountSetupDialog,
+   setRelocateDialog,
+   closeRelocateDialog,
++  setReportAbuseDialog,
++  closeReportAbuseDialog,
+ } = globalStateSlice.actions;
+diff --git a/src/redux/thunks/dialog.ts b/src/redux/thunks/dialog.ts
+index e880c40..f5b1649 100644
+--- a/src/redux/thunks/dialog.ts
++++ b/src/redux/thunks/dialog.ts
+@@ -1,6 +1,8 @@
+ import { ConflictDetail, FileResponse } from "../../api/explorer.ts";
++import { User } from "../../api/user.ts";
+ import { Response } from "../../api/request.ts";
+ import { DeleteOption } from "../../component/FileManager/Dialogs/DeleteConfirmation.tsx";
++import CrUri from "../../util/uri.ts";
+ import { setFileDeleteModal, setRenameFileModal } from "../fileManagerSlice.ts";
+ import {
+   DialogSelectOption,
+@@ -9,11 +11,13 @@ import {
+   setCreateNewDialog,
+   setLockConflictDialog,
+   setPathSelectionDialog,
++  setReportAbuseDialog,
+   setSaveAsDialog,
+   setSelectOptionDialog,
+   setStaleVersionDialog,
+ } from "../globalStateSlice.ts";
+ import { AppThunk } from "../store.ts";
++import { queueLoadShareInfo } from "./share.ts";
+ 
+ export const promiseId = () => new Date().getTime().toString();
+ export const deleteDialogPromisePool: {
+@@ -265,3 +269,30 @@ export function selectOption(options: DialogSelectOption[], title: string): AppT
+     });
+   };
+ }
++
++export function openReportAbuseShareDialog(index: number): AppThunk<Promise<void>> {
++  return async (dispatch, getState) => {
++    const { path } = getState().fileManager[index];
++    if (!path) return;
++    const info = await dispatch(queueLoadShareInfo(new CrUri(path), false));
++    if (!info) return;
++    dispatch(
++      setReportAbuseDialog({
++        open: true,
++        share: info,
++        fileUri: path,
++      }),
++    );
++  };
++}
++
++export function openReportAbuseUserDialog(user: User): AppThunk {
++  return (dispatch) => {
++    dispatch(
++      setReportAbuseDialog({
++        open: true,
++        user,
++      }),
++    );
++  };
++}
+diff --git a/src/redux/thunks/filemanager.ts b/src/redux/thunks/filemanager.ts
+index c9ac615..f85c797 100644
+--- a/src/redux/thunks/filemanager.ts
++++ b/src/redux/thunks/filemanager.ts
+@@ -1,5 +1,8 @@
+ import dayjs from "dayjs";
++import i18next from "i18next";
++import { enqueueSnackbar } from "notistack";
+ import { getFileInfo, getFileList, getUserCapacity, sendPatchViewSync } from "../../api/api.ts";
++import { DefaultCloseAction } from "../../component/Common/Snackbar/snackbar.tsx";
+ import { ExplorerView, FileResponse, FileType, ListResponse, Metadata } from "../../api/explorer.ts";
+ import { getActionOpt } from "../../component/FileManager/ContextMenu/useActionDisplayOpt.ts";
+ import { ListViewColumnSetting } from "../../component/FileManager/Explorer/ListView/Column.tsx";
+@@ -134,6 +137,29 @@ export function checkReadMeEnabled(index: number): AppThunk {
+   };
+ }
+ 
++let lastStoragePolicy: string | undefined;
++
++export function resetLastStoragePolicy() {
++  lastStoragePolicy = undefined;
++}
++
++export function alertStoragePolicyChange(index: number): AppThunk {
++  return async (_, getState) => {
++    if (!SessionManager.getWithFallback(UserSettings.NotifyStoragePolicyChange)) {
++      return;
++    }
++    const { storage_policy, single_file_view } = getState().fileManager[index]?.list ?? {};
++    if (storage_policy && lastStoragePolicy !== storage_policy.id && !single_file_view) {
++      lastStoragePolicy = storage_policy.id;
++      enqueueSnackbar({
++        message: i18next.t("fileManager.currentStoragePolicy", { policy: storage_policy.name }),
++        variant: "default",
++        action: DefaultCloseAction,
++      });
++    }
++  };
++}
++
+ export function checkOpenViewerQuery(index: number): AppThunk {
+   return async (dispatch, getState) => {
+     const currentUrl = new URL(window.location.href);
+diff --git a/src/redux/thunks/session.ts b/src/redux/thunks/session.ts
+index 024f986..1fd1d47 100644
+--- a/src/redux/thunks/session.ts
++++ b/src/redux/thunks/session.ts
+@@ -18,6 +18,7 @@ import {
+ } from "../globalStateSlice.ts";
+ import { AppThunk } from "../store.ts";
+ import { longRunningTaskWithSnackbar } from "./file.ts";
++import { resetLastStoragePolicy } from "./filemanager.ts";
+ import { updateSiteConfig } from "./site.ts";
+ 
+ export function refreshUserSession(session: LoginResponse, redirect: string | null): AppThunk {
+@@ -43,6 +44,7 @@ export function setTargetSession(session: LoginResponse): AppThunk {
+     dispatch(setDrawerWidth(SessionManager.getWithFallback(UserSettings.DrawerWidth)));
+     dispatch(setDarkMode(SessionManager.get(UserSettings.PreferredDarkMode)));
+     // TODO: clear fm cache
++    resetLastStoragePolicy();
+     dispatch(setPolicyOptionCache());
+     dispatch(clearSessionCache({ index: 0, value: undefined }));
+     refreshTimeZone();
+diff --git a/src/router/index.tsx b/src/router/index.tsx
+index 90fb541..270a404 100644
+--- a/src/router/index.tsx
++++ b/src/router/index.tsx
+@@ -197,6 +197,20 @@ export const router = createBrowserRouter([
+                   return { Component: DuplicateEntitySetting };
+                 },
+               },
++              {
++                path: "event",
++                async lazy() {
++                  let { EventList } = await import("../component/Admin/AdminBundle.tsx");
++                  return { Component: EventList };
++                },
++              },
++              {
++                path: "abuse",
++                async lazy() {
++                  let { AbuseReportList } = await import("../component/Admin/AdminBundle.tsx");
++                  return { Component: AbuseReportList };
++                },
++              },
+               {
+                 path: "task",
+                 async lazy() {
+diff --git a/src/session/index.ts b/src/session/index.ts
+index 2d68e9c..d7ae7cc 100644
+--- a/src/session/index.ts
++++ b/src/session/index.ts
+@@ -33,6 +33,7 @@ export enum UserSettings {
+   UploadOverwrite = "upload_overwrite",
+   TimeZone = "time_zone",
+   TreeViewAutoExpand = "tree_view_auto_expand",
++  NotifyStoragePolicyChange = "notify_storage_policy_change",
+   FolderClickAction = "folder_click_action",
+ }
+ 
+@@ -64,6 +65,7 @@ export const UserSettingsDefault: { [key: string]: any } = {
+   [UserSettings.UploadOverwrite]: false,
+   [UserSettings.TimeZone]: "Asia/Shanghai",
+   [UserSettings.TreeViewAutoExpand]: true,
++  [UserSettings.NotifyStoragePolicyChange]: false,
+   [UserSettings.FolderClickAction]: "open",
+ };
+ 
+@@ -266,9 +268,16 @@ export class Manager {
+ 
+   public removeSession(uid: string) {
+     delete this.state.sessions[uid];
++    if (this.state.current === uid) {
++      this.state.current = undefined;
++    }
+     this.syncToStore();
+   }
+ 
++  public validSession(): Session[] {
++    return Object.values(this.state.sessions).filter((session) => !!session?.user?.id);
++  }
++
+   private syncToStore = () => {
+     localStorage.setItem(SESSION_KEY, JSON.stringify(this.state));
+   };
+-- 
+2.52.0.windows.1
+
