@@ -6,6 +6,7 @@ import (
 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
 	"github.com/cloudreve/Cloudreve/v4/inventory/types"
 	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
+	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
 	"github.com/cloudreve/Cloudreve/v4/pkg/request"
 	"github.com/cloudreve/Cloudreve/v4/pkg/serializer"
 	"github.com/cloudreve/Cloudreve/v4/service/explorer"
@@ -292,10 +293,17 @@ func CreateFile(c *gin.Context) {
 		return
 	}
 
-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileCreate, audit.WithContent(&types.AuditLogContent{
-		OriginalName: resp.Name,
-		From:         service.Uri,
-	}))
+	opts := []audit.Option{
+		audit.WithContent(&types.AuditLogContent{
+			Category:     int(types.AuditLogFileCreate),
+			OriginalName: resp.Name,
+			From:         service.Uri,
+		}),
+	}
+	if fid, err := dependency.FromContext(c).HashIDEncoder().Decode(resp.ID, hashid.FileID); err == nil && fid > 0 {
+		opts = append(opts, audit.WithFileID(fid))
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileCreate, opts...)
 	c.JSON(200, serializer.Response{
 		Data: resp,
 	})
@@ -311,10 +319,17 @@ func RenameFile(c *gin.Context) {
 		return
 	}
 
-	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileRename, audit.WithContent(&types.AuditLogContent{
-		From:    service.Uri,
-		NewName: service.NewName,
-	}))
+	opts := []audit.Option{
+		audit.WithContent(&types.AuditLogContent{
+			Category: int(types.AuditLogFileRename),
+			From:     service.Uri,
+			NewName:  service.NewName,
+		}),
+	}
+	if fid, err := dependency.FromContext(c).HashIDEncoder().Decode(resp.ID, hashid.FileID); err == nil && fid > 0 {
+		opts = append(opts, audit.WithFileID(fid))
+	}
+	dependency.FromContext(c).AuditRecorder().RecordEvent(c, types.AuditLogFileRename, opts...)
 	c.JSON(200, serializer.Response{
 		Data: resp,
 	})
@@ -488,6 +503,16 @@ func DeleteVersion(c *gin.Context) {
 		From: service.Uri,
 	}))
 	c.JSON(200, serializer.Response{})
+}
+
+func GetFileActivities(c *gin.Context) {
+	service := ParametersFromContext[*explorer.FileActivitiesService](c, explorer.FileActivitiesParamCtx{})
+	res, err := service.List(c)
+	if err != nil {
+		c.JSON(200, serializer.Err(c, err))
+		return
+	}
+	c.JSON(200, serializer.Response{Data: res})
 }
 
 func PatchView(c *gin.Context) {

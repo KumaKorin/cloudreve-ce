@@ -61,6 +61,8 @@ type (
 		DeleteBy(ctx context.Context, args *DeleteAuditLogArgs) (int, error)
 		// ListBatchForArchive returns up to limit audit logs strictly after afterID matching the range and categories.
 		ListBatchForArchive(ctx context.Context, notBefore, notAfter time.Time, categories []int, afterID int, limit int) ([]*ent.AuditLog, error)
+		// ListByFile returns cursor-paginated audit logs for a specific file ID.
+		ListByFile(ctx context.Context, fileID int, types []int, userID *int, beforeID int, limit int) ([]*ent.AuditLog, error)
 	}
 )
 
@@ -223,4 +225,19 @@ func (c *auditLogClient) ListBatchForArchive(ctx context.Context, notBefore, not
 		q.Where(auditlog.TypeIn(categories...))
 	}
 	return q.Order(auditlog.ByID(sql.OrderAsc())).Limit(limit).All(ctx)
+}
+
+func (c *auditLogClient) ListByFile(ctx context.Context, fileID int, types []int, userID *int, beforeID int, limit int) ([]*ent.AuditLog, error) {
+	q := c.client.AuditLog.Query().
+		Where(auditlog.FileID(fileID))
+	if len(types) > 0 {
+		q.Where(auditlog.TypeIn(types...))
+	}
+	if userID != nil && *userID > 0 {
+		q.Where(auditlog.UserID(*userID))
+	}
+	if beforeID > 0 {
+		q.Where(auditlog.IDLT(beforeID))
+	}
+	return q.Order(auditlog.ByID(sql.OrderDesc())).Limit(limit).All(ctx)
 }

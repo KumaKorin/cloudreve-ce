@@ -773,6 +773,12 @@ func initMasterRouter(dep dependency.Dep) *gin.Engine {
 				controllers.FromQuery[explorer.GetFileInfoService](explorer.GetFileInfoParameterCtx{}),
 				controllers.GetFileInfo,
 			)
+			// Get file activities
+			file.GET("activities",
+				middleware.LoginRequired(),
+				controllers.FromQuery[explorer.FileActivitiesService](explorer.FileActivitiesParamCtx{}),
+				controllers.GetFileActivities,
+			)
 			// Version management
 			version := file.Group("version", middleware.RequiredScopes(types.ScopeFilesWrite))
 			{
