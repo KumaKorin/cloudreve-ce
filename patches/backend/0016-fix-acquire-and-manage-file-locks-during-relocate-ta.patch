@@ -1,0 +1,130 @@
+From 1c6f5cfb9247808a09ee1ceb3f1ac69f96c2cfef Mon Sep 17 00:00:00 2001
+From: KumaKorin <me@korin.im>
+Date: Sat, 19 Dec 2026 08:07:21 +0800
+Subject: [PATCH] fix: acquire and manage file locks during relocate task
+
+---
+ pkg/filemanager/workflows/relocate.go | 50 +++++++++++++++++++++++++++
+ 1 file changed, 50 insertions(+)
+
+diff --git a/pkg/filemanager/workflows/relocate.go b/pkg/filemanager/workflows/relocate.go
+index edef374..ad97575 100644
+--- a/pkg/filemanager/workflows/relocate.go
++++ b/pkg/filemanager/workflows/relocate.go
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
+ 	"fmt"
+ 	"sync/atomic"
++	"time"
+ 
+ 	"github.com/cloudreve/Cloudreve/v4/application/dependency"
+ 	"github.com/cloudreve/Cloudreve/v4/ent"
+@@ -15,6 +16,7 @@ import (
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/audit"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/fs/dbfs"
++	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/lock"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/filemanager/manager"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/hashid"
+ 	"github.com/cloudreve/Cloudreve/v4/pkg/logging"
+@@ -40,6 +42,7 @@ type (
+ 		Folders      []int             `json:"folders,omitempty"`
+ 		CurrentIndex int               `json:"current_index,omitempty"`
+ 		Failed       int               `json:"failed,omitempty"`
++		LockTokens   []string          `json:"lock_tokens,omitempty"`
+ 	}
+ )
+ 
+@@ -47,6 +50,8 @@ const (
+ 	RelocateTaskPhaseIndexing RelocateTaskPhase = ""
+ 	RelocateTaskPhaseTransfer RelocateTaskPhase = "transfer"
+ 	RelocateTaskPhaseFinish   RelocateTaskPhase = "finish"
++
++	relocateLockDuration = time.Hour
+ )
+ 
+ func init() {
+@@ -120,6 +125,13 @@ func (m *RelocateTask) Do(ctx context.Context) (task.Status, error) {
+ 		return task.StatusError, fmt.Errorf("unknown relocate phase: %s", m.state.Phase)
+ 	}
+ 
++	if next == task.StatusError && len(m.state.LockTokens) > 0 {
++		user := inventory.UserFromContext(ctx)
++		fm := manager.NewFileManager(dep, user)
++		m.releaseLocks(ctx, fm)
++		fm.Recycle()
++	}
++
+ 	newStateStr, marshalErr := json.Marshal(m.state)
+ 	if marshalErr != nil {
+ 		return task.StatusError, fmt.Errorf("failed to marshal state: %w", marshalErr)
+@@ -132,6 +144,24 @@ func (m *RelocateTask) Do(ctx context.Context) (task.Status, error) {
+ 	return next, err
+ }
+ 
++func (m *RelocateTask) releaseLocks(ctx context.Context, fm manager.FileManager) {
++	if len(m.state.LockTokens) == 0 {
++		return
++	}
++	if err := fm.Unlock(ctx, m.state.LockTokens...); err != nil {
++		m.l.Warning("Failed to unlock relocate resources: %s", err)
++	}
++	m.state.LockTokens = nil
++}
++
++func (m *RelocateTask) refreshLocks(ctx context.Context, fm manager.FileManager) {
++	for _, token := range m.state.LockTokens {
++		if _, err := fm.Refresh(ctx, relocateLockDuration, token); err != nil {
++			m.l.Warning("Failed to refresh relocate lock token %q: %s", token, err)
++		}
++	}
++}
++
+ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.Status, error) {
+ 	user := inventory.UserFromContext(ctx)
+ 	fm := manager.NewFileManager(dep, user)
+@@ -155,6 +185,17 @@ func (m *RelocateTask) indexing(ctx context.Context, dep dependency.Dep) (task.S
+ 			continue
+ 		}
+ 
++		if !file.IsRootFolder() {
++			ls, lockErr := fm.Lock(ctx, relocateLockDuration, user, false, lock.Application{
++				Type: string(fs.ApplicationRelocate),
++			}, uri, "")
++			if lockErr != nil {
++				m.releaseLocks(ctx, fm)
++				return task.StatusError, fmt.Errorf("failed to lock %s for relocate: %w", uri, lockErr)
++			}
++			m.state.LockTokens = append(m.state.LockTokens, ls.LastToken())
++		}
++
+ 		if file.Type() == types.FileTypeFile {
+ 			for _, e := range file.Entities() {
+ 				if e.PolicyID() != m.state.DstPolicyID && !entitySet[e.ID()] {
+@@ -238,7 +279,12 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 	}
+ 	m.Unlock()
+ 
++	lastLockRefresh := time.Now()
+ 	for m.state.CurrentIndex < totalEntities {
++		if time.Since(lastLockRefresh) >= 10*time.Minute {
++			m.refreshLocks(ctx, fm)
++			lastLockRefresh = time.Now()
++		}
+ 		entityID := m.state.Entities[m.state.CurrentIndex]
+ 
+ 		entModel, err := dep.FileClient().GetEntityByID(ctx, entityID)
+@@ -389,6 +435,10 @@ func (m *RelocateTask) transfer(ctx context.Context, dep dependency.Dep) (task.S
+ 
+ func (m *RelocateTask) finish(ctx context.Context, dep dependency.Dep) (task.Status, error) {
+ 	user := inventory.UserFromContext(ctx)
++	fm := manager.NewFileManager(dep, user)
++	defer fm.Recycle()
++	defer m.releaseLocks(ctx, fm)
++
+ 	dstPolicy, _ := dep.StoragePolicyClient().GetPolicyByID(ctx, m.state.DstPolicyID)
+ 	dstPolicyName := ""
+ 	if dstPolicy != nil {
+-- 
+2.52.0.windows.1
+
